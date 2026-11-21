@@ -8,6 +8,8 @@ pub mod expiry;
 pub mod generate;
 pub mod hash;
 pub mod keys;
+pub mod keyserver;
+pub mod password;
 pub mod widgets;
 
 use eframe::egui;
@@ -20,6 +22,8 @@ pub enum Event {
     RefreshKeys,
     Info(String),
     Error(String),
+    /// Switch to the Keyserver tab with this key (fingerprint) preselected.
+    OpenKeyserver(String),
 }
 
 /// What every tab gets each frame.
@@ -41,6 +45,9 @@ impl Env<'_> {
     }
     pub fn refresh_keys(&mut self) {
         self.events.push(Event::RefreshKeys);
+    }
+    pub fn open_keyserver(&mut self, fingerprint: impl Into<String>) {
+        self.events.push(Event::OpenKeyserver(fingerprint.into()));
     }
 
     /// Keys usable as encryption recipients.

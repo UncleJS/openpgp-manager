@@ -23,6 +23,13 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 sha1 = "0.10"
+argon2 = { version = "0.5", features = ["std"] }
+bcrypt = "0.17"
+sha-crypt = "0.5"
+getrandom = "0.2"
+zeroize = "1"
+ureq = { version = "2", features = ["json"] }
+serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
