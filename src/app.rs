@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 
+use crate::changelog::{self, Line, VERSION};
 use crate::gpg::{ops, Gpg, Key};
 use crate::task::{take_result, Task};
 use crate::theme;
@@ -82,6 +83,8 @@ pub struct App {
     /// A refresh was requested while a listing was running.
     refresh_pending: bool,
     notices: Vec<Notice>,
+    /// The About / What's new window is open (not persisted).
+    show_about: bool,
 
     keys_tab: KeysTab,
     encrypt: EncryptTab,
@@ -109,6 +112,7 @@ impl App {
             keys_task: None,
             refresh_pending: false,
             notices: Vec::new(),
+            show_about: false,
             keys_tab: KeysTab::default(),
             encrypt: EncryptTab::default(),
             decrypt: DecryptTab::default(),
@@ -161,6 +165,13 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("OpenPGP Manager").strong().size(17.0));
+                let version = egui::Button::new(
+                    RichText::new(format!("v{VERSION}")).small().color(theme::muted(self.settings.dark)),
+                )
+                .frame(false);
+                if ui.add(version).on_hover_text("About and what's new").clicked() {
+                    self.show_about = !self.show_about;
+                }
                 ui.separator();
                 for t in Tab::ALL {
                     ui.selectable_value(&mut self.settings.tab, t, RichText::new(t.label()).size(15.0));
@@ -196,6 +207,7 @@ impl App {
         egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let dark = self.settings.dark;
+                ui.colored_label(theme::muted(dark), format!("OpenPGP Manager v{VERSION} ·"));
                 ui.colored_label(theme::muted(dark), "© 2026 UncleJS — Licensed under");
                 ui.hyperlink_to("AGPL-3.0-or-later", "https://www.gnu.org/licenses/agpl-3.0.txt");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -213,6 +225,51 @@ impl App {
                 });
             });
         });
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        let dark = self.settings.dark;
+        egui::Window::new("About OpenPGP Manager")
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([560.0, 520.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.heading(format!("OpenPGP Manager {VERSION}"));
+                    ui.label(
+                        "Desktop app for your GnuPG keyring: keys, encrypt, decrypt, sign, verify and checksums.",
+                    );
+                    if let Ok(v) = &self.gpg_version {
+                        ui.colored_label(theme::muted(dark), format!("Using {v}"));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.colored_label(theme::muted(dark), "© 2026 UncleJS — Licensed under");
+                        ui.hyperlink_to("AGPL-3.0-or-later", "https://www.gnu.org/licenses/agpl-3.0.txt");
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("What's new").strong().size(17.0));
+                    for line in changelog::entries(changelog::RAW) {
+                        match line {
+                            Line::Version(v) => {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(v).strong().size(15.0).color(theme::accent(dark)));
+                            }
+                            Line::Section(s) => {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(s).strong());
+                            }
+                            Line::Bullet(b) => {
+                                ui.add(egui::Label::new(format!("• {b}")).wrap());
+                            }
+                            Line::Text(t) => {
+                                ui.add(egui::Label::new(t).wrap());
+                            }
+                        }
+                    }
+                });
+            });
+        self.show_about = open;
     }
 
     fn notices_ui(&mut self, ui: &mut egui::Ui) {
@@ -258,6 +315,9 @@ impl eframe::App for App {
 
         self.top_bar(ctx);
         self.footer(ctx);
+        if self.show_about {
+            self.about_window(ctx);
+        }
 
         let mut events = Vec::new();
         egui::CentralPanel::default().show(ctx, |ui| {

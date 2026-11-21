@@ -2,6 +2,7 @@
 // Copyright (C) 2026 UncleJS
 
 use openpgp_manager::app::App;
+use openpgp_manager::changelog::VERSION;
 
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "-h" || a == "--help") {
@@ -11,14 +12,14 @@ fn main() -> eframe::Result<()> {
              Environment:\n  \
              GNUPGHOME             use this GnuPG home instead of ~/.gnupg\n  \
              OPENPGP_MANAGER_GPG   path of the gpg binary (default: gpg)",
-            env!("CARGO_PKG_VERSION")
+            VERSION
         );
         return Ok(());
     }
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("OpenPGP Manager")
+            .with_title(format!("OpenPGP Manager {VERSION}"))
             .with_app_id("openpgp-manager")
             .with_inner_size([1150.0, 780.0])
             .with_min_inner_size([820.0, 540.0]),

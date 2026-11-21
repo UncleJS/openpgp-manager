@@ -5,6 +5,7 @@
 //! plus file checksum creation and confirmation.
 
 pub mod app;
+pub mod changelog;
 pub mod gpg;
 pub mod hash;
 pub mod task;

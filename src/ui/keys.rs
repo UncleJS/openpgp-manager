@@ -172,6 +172,9 @@ impl KeysTab {
             let table_h = (ui.available_height() * 0.5).max(160.0);
             let mut clicked: Option<String> = None;
             ui.push_id("keys_table", |ui| {
+                // Selectable labels sense click-and-drag and would swallow the
+                // row click, so the selection never changed.
+                ui.style_mut().interaction.selectable_labels = false;
                 TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)

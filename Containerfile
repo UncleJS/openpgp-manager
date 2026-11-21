@@ -35,11 +35,13 @@ RUN mkdir -p src \
 COPY src ./src
 COPY tests ./tests
 COPY assets ./assets
+COPY CHANGELOG.md ./
 
 # COPY keeps the host mtimes, which can be older than the dummy build above;
-# touch the sources so cargo rebuilds the crate instead of reusing the stub.
+# touch the sources (and CHANGELOG.md, embedded via include_str!) so cargo
+# rebuilds the crate instead of reusing the stub.
 # Tests create their own temporary GNUPGHOMEs and use the container's gpg-agent.
-RUN find src tests -type f -exec touch {} + \
+RUN find src tests CHANGELOG.md -type f -exec touch {} + \
     && cargo test --release \
     && cargo build --release \
     && mkdir -p /out \

@@ -1,6 +1,7 @@
 # OpenPGP Manager
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-egui%2Feframe-orange.svg)](https://www.rust-lang.org)
 [![egui](https://img.shields.io/badge/GUI-egui-blueviolet.svg)](https://github.com/emilk/egui)
 [![GnuPG](https://img.shields.io/badge/GnuPG-2.2%2B-green.svg)](https://gnupg.org)
@@ -31,6 +32,7 @@ OpenPGP Manager (`openpgp-manager`) is a native Rust desktop GUI built with egui
   - [Build flow](#build-flow)
 - [Project layout](#project-layout)
 - [Security notes](#security-notes)
+- [Versioning and changelog](#versioning-and-changelog)
 - [Development](#development)
 - [License](#license)
 
@@ -82,6 +84,7 @@ All scripts live in `scripts/`, work from any directory, are idempotent, and sup
 | `start.sh` | Launches the app in the background, using `~/.local/bin/openpgp-manager` if installed, else `dist/openpgp-manager`. `--gnupghome DIR` (or `--gnupghome=DIR`) runs it with `GNUPGHOME=DIR`; the directory must exist. The pid file is `$XDG_RUNTIME_DIR/openpgp-manager.pid`, or `~/.local/state/openpgp-manager/openpgp-manager.pid` (`$XDG_STATE_HOME`) when there is no runtime dir. There is no URL or port: it opens a window. | `--gnupghome DIR`, `--gnupghome=DIR`, `-h` |
 | `stop.sh` | Stops the running app (SIGTERM, then SIGKILL after 10 s). | `-h` |
 | `restart.sh` | Runs `stop.sh`, then `start.sh`, passing all options on to `start.sh` (e.g. `--gnupghome DIR`). | `start.sh` options, `-h` |
+| `bump-version.sh` | Cuts a release: `scripts/bump-version.sh X.Y.Z` sets the version in `Cargo.toml`, `Cargo.lock` and the version badges in `README.md` and `CHANGELOG.md`, and moves the `[Unreleased]` changelog entries under a new `## [X.Y.Z] - yyyy-MM-dd` heading (UTC date) with a TOC entry. Refuses a version that is not strict SemVer or not greater than the current one, and an empty `[Unreleased]` section. Edits files in the repo only; never commits or tags. | `<X.Y.Z>`, `-h`, `--help` |
 | `uninstall.sh` | Stops the app, stops and resets the builder service, and removes build containers (including external buildah containers on this repo's images), the builder image and its layers, the base image (if unused), the installed binary and desktop file, the pid file and its state dir, temp files left by an interrupted install, and `dist/`. No podman volumes are used. Ends with a leftover check and exits non-zero if something remains. | `--purge`, `--remove-quadlets`, `-h` |
 
 The builder image is defined by the Quadlet unit `quadlet/openpgp-manager-builder.build`, which produces the service `openpgp-manager-builder-build.service`. The repo copy contains the placeholder `@REPO_DIR@`; `install.sh` replaces it with the absolute repo path when it copies the unit to `~/.config/containers/systemd/`. The service is a oneshot with `RemainAfterExit=yes`, so a plain `start` does nothing after the first successful build; use `restart` to rebuild:
@@ -120,7 +123,7 @@ OPENPGP_MANAGER_GPG=/usr/bin/gpg2 openpgp-manager        # path of the gpg binar
 - `GNUPGHOME`: the GnuPG home to use. Unset means `~/.gnupg`. `scripts/start.sh --gnupghome DIR` sets it for you.
 - `OPENPGP_MANAGER_GPG`: the `gpg` program to run. Unset or empty means `gpg` from `PATH`.
 
-The footer shows the gpg version, the GnuPG home in use and the number of keys.
+The footer shows the app version, the gpg version, the GnuPG home in use and the number of keys. Click the `vX.Y.Z` button in the top bar to open the **About / What's new** window with the full changelog.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -239,6 +242,7 @@ The builder image is based on Fedora 45. `Cargo.lock` is produced in the contain
 ├── .containerignore      # keeps target/, dist/ and .git/ out of the build context
 ├── .gitignore
 ├── Cargo.toml
+├── CHANGELOG.md          # release notes (Keep a Changelog)
 ├── Cargo.lock
 ├── Containerfile
 ├── LICENSE
@@ -251,6 +255,7 @@ The builder image is based on Fedora 45. `Cargo.lock` is produced in the contain
 │   ├── common.sh
 │   ├── install.sh
 │   ├── build.sh
+│   ├── bump-version.sh   # release version bump + changelog
 │   ├── start.sh
 │   ├── stop.sh
 │   ├── restart.sh
@@ -259,6 +264,7 @@ The builder image is based on Fedora 45. `Cargo.lock` is produced in the contain
 │   ├── main.rs           # entry point, --help
 │   ├── lib.rs
 │   ├── app.rs            # main window, tabs, top bar and footer
+│   ├── changelog.rs      # version + changelog parser for the About window
 │   ├── hash.rs           # SHA digests, checksum file format/parsing
 │   ├── task.rs           # background tasks
 │   ├── theme.rs          # dark/light theme
@@ -290,6 +296,37 @@ The builder image is based on Fedora 45. `Cargo.lock` is produced in the contain
 - SHA-1 is offered for legacy checksums only. Prefer SHA-256 or stronger.
 - Removing a key asks for confirmation, and deletes the secret key as well if one exists.
 - The uninstall script never touches `~/.gnupg`.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Versioning and changelog
+
+The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`MAJOR.MINOR.PATCH`). The `version` in `Cargo.toml` is the single source of truth; everything else is derived from it at build time or updated by `scripts/bump-version.sh`.
+
+Where the version shows:
+
+- the `vX.Y.Z` button in the top bar, which opens the **About / What's new** window with the changelog;
+- the footer;
+- the window title;
+- `openpgp-manager --help`.
+
+Release notes are kept in [CHANGELOG.md](CHANGELOG.md) in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. To make a release:
+
+1. Add every user-visible change as a `- ` bullet under `## [Unreleased]` in `CHANGELOG.md` (grouped under `### Added`, `### Changed`, `### Fixed`, ...).
+2. Run `scripts/bump-version.sh X.Y.Z`. It updates `Cargo.toml`, `Cargo.lock` and the version badges, and moves the Unreleased entries under `## [X.Y.Z] - yyyy-MM-dd`.
+3. Run `scripts/build.sh` to build and test in the container.
+4. Review `git diff`, then commit.
+5. Tag the release: `git tag vX.Y.Z`.
+
+```mermaid
+flowchart LR
+    E["Entries under<br/>## [Unreleased]"] --> B["scripts/bump-version.sh X.Y.Z"]
+    B --> BLD[scripts/build.sh]
+    BLD --> C[git commit]
+    C --> T[git tag vX.Y.Z]
+```
+
+The build (and `cargo test`) fails if `CHANGELOG.md` has no `## [<version>]` section for the version in `Cargo.toml`, so a version bump without release notes cannot be built.
 
 [↑ Back to TOC](#table-of-contents)
 
