@@ -7,7 +7,7 @@
 [![GnuPG](https://img.shields.io/badge/GnuPG-2.2%2B-green.svg)](https://gnupg.org)
 [![Podman](https://img.shields.io/badge/Podman-rootless-892ca0.svg)](https://podman.io)
 
-OpenPGP Manager (`openpgp-manager`) is a native Rust desktop GUI built with egui/eframe. It runs on the host and drives the host's GnuPG (`gpg` binary and your real `~/.gnupg`). Passphrases are entered in the normal gpg-agent pinentry dialog, so the application never sees them.
+OpenPGP Manager (`openpgp-manager`) is a native Rust desktop GUI built with egui/eframe. It runs on the host and drives the host's GnuPG (`gpg` binary and your real `~/.gnupg`). Key passphrases are entered in the normal gpg-agent pinentry dialog, so the application never sees them. The separate Passwords tab hashes, checks and derives passwords locally, without gpg.
 
 ## Table of Contents
 
@@ -20,12 +20,15 @@ OpenPGP Manager (`openpgp-manager`) is a native Rust desktop GUI built with egui
 - [Usage](#usage)
   - [Command line and environment](#command-line-and-environment)
   - [Keys](#keys)
+  - [Keyserver](#keyserver)
   - [Encrypt](#encrypt)
   - [Decrypt](#decrypt)
   - [Sign](#sign)
   - [Verify](#verify)
   - [Checksums: Create SHA](#checksums-create-sha)
   - [Checksums: Confirm SHA](#checksums-confirm-sha)
+  - [Passwords](#passwords)
+  - [Password derivation spec v1](#password-derivation-spec-v1)
   - [Theme, dates and settings](#theme-dates-and-settings)
 - [Architecture](#architecture)
   - [Runtime flow](#runtime-flow)
@@ -38,10 +41,12 @@ OpenPGP Manager (`openpgp-manager`) is a native Rust desktop GUI built with egui
 
 ## Features
 
-- Tabs: Keys, Encrypt, Decrypt, Sign, Verify, Checksums.
+- Tabs: Keys, Keyserver, Encrypt, Decrypt, Sign, Verify, Checksums, Passwords.
 - Keys: list the keyring (public and secret, validity, algorithm, created, expiry; expired keys are red, keys expiring within 30 days are amber), generate key pairs (ed25519 + cv25519, RSA 3072 or 4096, with expiry), import (file or pasted armored text), export a public key (clipboard or `.asc`), extend or set the expiry of (expired) keys including subkeys, and remove keys with a confirmation (the secret key is removed too if present).
+- Keyserver: search a keyserver and import the results, fetch a key by fingerprint, send your public key (with the email verification flow of keys.openpgp.org), and refresh one or all keys. The default server is `hkps://keys.openpgp.org`.
 - Encrypt, Decrypt, Sign (clearsign, detached, inline) and Verify (clearsigned text, signed files, or a file plus a detached `.sig`/`.asc`), for both text and files.
 - Checksums: create SHA digests and confirm them against an expected value. Hashing streams on a worker thread with progress and cancel.
+- Passwords: hash a phrase as Argon2id, bcrypt, SHA-512-crypt or SHA-256-crypt (for apps, htpasswd and `/etc/shadow`), check a phrase against an existing hash, take the plain SHA of text, and derive a repeatable password from a master phrase and a site name.
 - Dark theme by default with a toggle in the top bar; dates are shown in local time as `yyyy-MM-dd` (key table) and `yyyy-MM-dd HH:mm:ss` (key details).
 
 [↑ Back to TOC](#table-of-contents)
@@ -129,7 +134,20 @@ The footer shows the app version, the gpg version, the GnuPG home in use and the
 
 ### Keys
 
-Lists the keyring with validity, algorithm, created date and expiry. Use the buttons to generate a key pair (ed25519 + cv25519, RSA 3072/4096, with expiry), import from a file or pasted armored text, export a public key to the clipboard or an `.asc` file, extend or set the expiry (also for expired keys and their subkeys), or remove a key after confirming.
+Lists the keyring with validity, algorithm, created date and expiry. Use the buttons to generate a key pair (ed25519 + cv25519, RSA 3072/4096, with expiry), import from a file or pasted armored text, export a public key to the clipboard or an `.asc` file, extend or set the expiry (also for expired keys and their subkeys), or remove a key after confirming. **🌐 Keyserver…** in the key details opens the Keyserver tab with that key selected.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Keyserver
+
+The server field at the top defaults to `hkps://keys.openpgp.org` and is remembered. Leave it empty to use GnuPG's own setting (`keyserver` in `~/.gnupg/dirmngr.conf`). Search, fetch, send and refresh run through `gpg` and `dirmngr`, except the keys.openpgp.org upload described below.
+
+- **Search**: enter a name, email address, fingerprint or key ID. The results show the key, user IDs, algorithm, created date and whether the key is revoked, expired or already in your keyring. Tick results and click **Import selected**. keys.openpgp.org only finds a key by email once its owner has verified that address, so search by the full email address or fingerprint.
+- **Fetch**: type a fingerprint (40 or 64 hex digits) or a long key ID (16) to import that key directly.
+- **Send**: pick a key and confirm. The confirmation lists what gets published.
+  - On keys.openpgp.org the key is uploaded through its VKS API (`https://keys.openpgp.org/vks/v1/upload`). The key is then findable by fingerprint. Each email address stays unpublished until you click **Send verification email** and then the link in that email. The address status (unpublished, verification email sent, published) is shown after the upload. Keys on keys.openpgp.org can be removed again through its manage page.
+  - On any other server the app runs `gpg --send-keys`. On SKS-style servers (for example `keyserver.ubuntu.com`) published keys and user IDs can never be deleted.
+- **Refresh**: update one key or the whole keyring from the server (new expiry dates, user IDs and revocations).
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -186,6 +204,40 @@ The saved files use the GNU format (`<hex digest>  <file name>`), so they can be
 
 [↑ Back to TOC](#table-of-contents)
 
+### Passwords
+
+Nothing typed in this tab is saved. **Clear** wipes every field, and switching modes wipes the phrases of the mode you leave. Copied text stays in the clipboard until you copy something else.
+
+- **Hash password**: type the phrase twice, pick a scheme and click **Hash**. The result is a self-describing string with a random salt, so every run gives a different string; all of them verify. Which scheme to pick:
+
+  | Scheme | Prefix | Use for |
+  |---|---|---|
+  | Argon2id (default 19 MiB, t=2, p=1) | `$argon2id$` | Applications and password databases (modern default) |
+  | bcrypt (default cost 12) | `$2b$` | `htpasswd` (Apache/nginx) and many web apps; phrases over 72 bytes are refused |
+  | SHA-512-crypt (default 5000 rounds) | `$6$` | Linux `/etc/shadow`, `chpasswd -e`, `usermod -p`, cloud-init |
+  | SHA-256-crypt | `$5$` | Older shadow setups; prefer SHA-512-crypt |
+
+  **Parameters** lets you raise the cost (Argon2 memory up to 1 GiB, iterations up to 10, parallelism up to 16; bcrypt cost up to 18; SHA-crypt rounds up to 10,000,000). Verify refuses pasted hashes above these limits, so a hostile hash cannot hang the app.
+- **Verify password**: paste a hash (`$argon2id$`, `$argon2i$`, `$argon2d$`, `$2a$`/`$2b$`/`$2y$`, `$6$`, `$5$`) and type the phrase. The scheme is detected from the prefix and the result is a large MATCH or NO MATCH.
+- **Text SHA**: the SHA-256/384/512 or SHA-1 hex digest of the text exactly as typed (UTF-8, including spaces and newlines). It is unsalted and fast, so it is fine for identifiers and checks but not for storing passwords; use **Hash password** for that.
+- **Derive password**: enter a master phrase, a site or label, an optional username, a counter, a length (8 to 64) and the character classes. The same inputs always give the same password, so it never has to be stored. Raise the counter to get a new password for the same site. The 4-character code next to the master phrase is always the same for the same phrase, so an unfamiliar code means a typo.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Password derivation spec v1
+
+This is fixed, so derived passwords never change between versions (a unit test pins a known output).
+
+1. `salt = SHA-256("openpgp-manager/derive/v1" ‖ 0x00 ‖ lowercase(trim(site)) ‖ 0x00 ‖ trim(username) ‖ 0x00 ‖ counter as 4-byte big-endian)`.
+2. `seed = Argon2id(master phrase as UTF-8, salt, m = 65536 KiB, t = 3, p = 1, v = 0x13, 256 bytes)`.
+3. Byte stream: the 256 seed bytes, then `SHA-512(seed ‖ n as 4-byte big-endian)` for n = 1, 2, ... when more bytes are needed.
+4. A uniform index below `k` takes the next byte `b` and accepts it when `b < 256 - (256 mod k)`, giving `b mod k`; otherwise it takes the next byte.
+5. Classes, in this order when enabled: `a-z`, `A-Z`, `0-9`, `!#$%&*+-=?@^_~`. Pick one character from each enabled class, then fill up to the length from all enabled classes joined in that order.
+6. Shuffle with Fisher-Yates: for `i` from length-1 down to 1, swap position `i` with a uniform index below `i + 1`.
+7. Master check code: first 2 bytes, as hex, of `Argon2id(master, salt = "openpgp-manager/master-check/v1", m = 19456 KiB, t = 2, p = 1, 32 bytes)`.
+
+[↑ Back to TOC](#table-of-contents)
+
 ### Theme, dates and settings
 
 The dark theme is the default; use the toggle in the top bar for light. Dates are shown in local time: the key table shows Created and Expires as `yyyy-MM-dd`, and the key details view shows `yyyy-MM-dd HH:mm:ss`. Settings are stored in `~/.local/share/openpgp-manager/`.
@@ -205,6 +257,9 @@ flowchart LR
     GPG --> AGENT[gpg-agent]
     AGENT --> PIN[pinentry dialog]
     GPG <--> RING[(~/.gnupg keyring)]
+    GPG --> DIRMNGR[dirmngr]
+    DIRMNGR --> KS[(Keyserver)]
+    JOB -. VKS upload / verify .-> KS
     UI --> HASH[Hash worker: sha2 / sha1]
     HASH --> FILES[(Files)]
     HASH -. progress / cancel .-> UI
@@ -266,6 +321,8 @@ The builder image is based on Fedora 45. `Cargo.lock` is produced in the contain
 │   ├── app.rs            # main window, tabs, top bar and footer
 │   ├── changelog.rs      # version + changelog parser for the About window
 │   ├── hash.rs           # SHA digests, checksum file format/parsing
+│   ├── keyserver.rs      # keyserver search parsing, keys.openpgp.org VKS client
+│   ├── password.rs       # password hashing/verification and derivation
 │   ├── task.rs           # background tasks
 │   ├── theme.rs          # dark/light theme
 │   ├── time.rs           # date formatting and expiry
@@ -281,6 +338,8 @@ The builder image is based on Fedora 45. `Cargo.lock` is produced in the contain
 │       ├── expiry.rs     # expiry dialog
 │       ├── crypto.rs     # Encrypt, Decrypt, Sign, Verify tabs
 │       ├── hash.rs       # Checksums tab
+│       ├── keyserver.rs  # Keyserver tab
+│       ├── password.rs   # Passwords tab
 │       └── widgets.rs    # shared widgets
 ├── tests/
 │   └── gpg_integration.rs
@@ -291,11 +350,15 @@ The builder image is based on Fedora 45. `Cargo.lock` is produced in the contain
 
 ## Security notes
 
-- Passphrases are never handled by the app: gpg-agent shows the pinentry dialog.
+- Key passphrases are never handled by the app: gpg-agent shows the pinentry dialog.
+- The Passwords tab does handle the phrases you type there. They stay in memory only, are never written to the settings file, and are wiped (zeroized) on **Clear** and when you switch modes. Copied passwords stay in the system clipboard until replaced.
+- Text SHA is unsalted and fast; never use it to store passwords. Use Argon2id, bcrypt or SHA-512-crypt instead.
+- Derived passwords are only as strong as the master phrase. Use a long, unique one.
 - The `--trust-model always` option in Encrypt is a checkbox that is off by default. It lets you encrypt to keys you have not signed or marked trusted; enable it only when you have verified the recipient's fingerprint yourself.
 - SHA-1 is offered for legacy checksums only. Prefer SHA-256 or stronger.
 - Removing a key asks for confirmation, and deletes the secret key as well if one exists.
 - The uninstall script never touches `~/.gnupg`.
+- The Keyserver tab is the only part that uses the network. Searching sends your query, and refreshing sends the fingerprints of your keys, to the chosen server. Sending a key publishes it and its user IDs; on SKS-style servers that cannot be undone.
 
 [↑ Back to TOC](#table-of-contents)
 

@@ -242,6 +242,105 @@ pub fn export_public(gpg: &Gpg, fingerprint: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn keyserver_args(server: &str) -> Vec<String> {
+    let s = server.trim();
+    if s.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--keyserver".into(), s.into()]
+    }
+}
+
+/// Search a keyserver. `server` empty means GnuPG's configured default.
+/// No match is an empty list, not an error.
+pub fn search_keys(
+    gpg: &Gpg,
+    server: &str,
+    query: &str,
+) -> Result<Vec<crate::keyserver::SearchHit>, String> {
+    let q = crate::keyserver::normalize_query(query);
+    if q.is_empty() {
+        return Err("Enter a name, email address, fingerprint or key ID.".into());
+    }
+    let mut args = vec!["--with-colons".to_string()];
+    args.extend(keyserver_args(server));
+    args.extend(["--search-keys".into(), "--".into(), q]);
+    let out = gpg.run(&args, None)?;
+    let hits = crate::keyserver::parse_search(&String::from_utf8_lossy(&out.stdout));
+    if out.success || !hits.is_empty() {
+        return Ok(hits);
+    }
+    if search_found_nothing(&out) {
+        return Ok(Vec::new());
+    }
+    Err(out.error("Keyserver search failed."))
+}
+
+/// gpg reports "no match" for a search as a failure. Recognise it by the
+/// ERROR/FAILURE status code (GPG_ERR_NO_DATA = 58, GPG_ERR_NOT_FOUND = 27;
+/// the low 16 bits are the code, the high bits the error source), or by
+/// gpg's exact wording, so network errors are not shown as "no keys found".
+fn search_found_nothing(out: &super::GpgOutput) -> bool {
+    let by_status = out.status.iter().any(|l| {
+        matches!(l.keyword.as_str(), "ERROR" | "FAILURE")
+            && l.args.last().and_then(|c| c.parse::<u32>().ok()).is_some_and(|c| matches!(c & 0xFFFF, 27 | 58))
+    });
+    let m = out.messages.to_ascii_lowercase();
+    by_status || m.contains("not found on keyserver") || m.contains("searching keyserver: no data")
+}
+
+/// Turn the result of a recv/refresh run into a summary, or an error that
+/// still says what was imported when only some keys failed.
+fn keyserver_import_result(out: &super::GpgOutput, what: &str) -> Result<ImportSummary, String> {
+    match (ImportSummary::from_status(&out.status), out.success) {
+        (Some(s), true) => Ok(s),
+        (None, true) => Ok(ImportSummary::default()),
+        (Some(s), false) if s.processed > 0 => Err(format!(
+            "{} Partly done: {}.",
+            out.error(what),
+            s.describe()
+        )),
+        _ => Err(out.error(what)),
+    }
+}
+
+/// Import keys by fingerprint or key ID from a keyserver.
+pub fn recv_keys(gpg: &Gpg, server: &str, ids: &[String]) -> Result<ImportSummary, String> {
+    if ids.is_empty() {
+        return Err("No key selected.".into());
+    }
+    let mut args = keyserver_args(server);
+    args.extend(["--recv-keys".into(), "--".into()]);
+    args.extend(ids.iter().cloned());
+    let out = gpg.run(&args, None)?;
+    if out.success && ImportSummary::from_status(&out.status).is_none() {
+        return Err(out.error("The keyserver returned no key."));
+    }
+    keyserver_import_result(&out, "Fetching keys from the keyserver failed.")
+}
+
+/// Update keys from a keyserver (new expiry, user IDs, revocations).
+/// An empty `fingerprints` refreshes the whole keyring.
+pub fn refresh_keys(
+    gpg: &Gpg,
+    server: &str,
+    fingerprints: &[String],
+) -> Result<ImportSummary, String> {
+    let mut args = keyserver_args(server);
+    args.extend(["--refresh-keys".into(), "--".into()]);
+    args.extend(fingerprints.iter().cloned());
+    let out = gpg.run(&args, None)?;
+    keyserver_import_result(&out, "Refreshing keys from the keyserver failed.")
+}
+
+/// Upload a public key with `gpg --send-keys`.
+pub fn send_key(gpg: &Gpg, server: &str, fingerprint: &str) -> Result<(), String> {
+    let mut args = keyserver_args(server);
+    args.extend(["--send-keys".into(), "--".into(), fingerprint.into()]);
+    gpg.run(&args, None)?.ok_or("Sending the key to the keyserver failed.")?;
+    Ok(())
+}
+
 /// Set the expiry of the primary key and, if `subkeys` is non-empty, of
 /// those subkeys too (expired subkeys must be named explicitly; gpg's `*`
 /// skips them).

@@ -17,6 +17,17 @@ How to maintain: add every user-visible change under `[Unreleased]` in the match
 
 ## [Unreleased]
 
+### Added
+
+- Keyserver tab (default `hkps://keys.openpgp.org`, configurable): search and import results, fetch by fingerprint or key ID, send a public key, and refresh one or all keys.
+- Sending to keys.openpgp.org uses its VKS API and can request the email verification that publishes your addresses.
+- **🌐 Keyserver…** button in the Keys tab details opens the Keyserver tab for that key.
+- Passwords tab, which works locally without gpg.
+- Hash password: Argon2id, bcrypt, SHA-512-crypt and SHA-256-crypt hash strings with a random salt and adjustable cost, for apps, htpasswd and `/etc/shadow`.
+- Verify password: check a phrase against an existing hash; the scheme is detected from its prefix.
+- Text SHA: SHA-256/384/512 or SHA-1 digest of typed text.
+- Derive password: a repeatable password from a master phrase, site, username and counter (Argon2id, spec v1 in the README), with a master-phrase check code.
+
 [↑ Back to TOC](#table-of-contents)
 
 ## [0.2.0] - 2026-11-21

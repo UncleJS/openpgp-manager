@@ -289,6 +289,13 @@ impl KeysTab {
                     saved_to: None,
                 });
             }
+            if ui
+                .button("🌐 Keyserver…")
+                .on_hover_text("Publish or refresh this key on a keyserver")
+                .clicked()
+            {
+                env.open_keyserver(k.fingerprint.clone());
+            }
             let label = if st == KeyState::Expired {
                 "⏰ Extend expiry…"
             } else {

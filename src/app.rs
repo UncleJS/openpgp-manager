@@ -10,12 +10,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::changelog::{self, Line, VERSION};
 use crate::gpg::{ops, Gpg, Key};
+use crate::keyserver;
 use crate::task::{take_result, Task};
 use crate::theme;
 use crate::time;
 use crate::ui::crypto::{DecryptTab, EncryptTab, SignTab, VerifyTab};
 use crate::ui::hash::ChecksumsTab;
 use crate::ui::keys::KeysTab;
+use crate::ui::keyserver::KeyserverTab;
+use crate::ui::password::PasswordsTab;
 use crate::ui::{Env, Event};
 
 const INFO_TIMEOUT: Duration = Duration::from_secs(8);
@@ -29,16 +32,20 @@ pub enum Tab {
     Sign,
     Verify,
     Checksums,
+    Passwords,
+    Keyserver,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 8] = [
         Tab::Keys,
+        Tab::Keyserver,
         Tab::Encrypt,
         Tab::Decrypt,
         Tab::Sign,
         Tab::Verify,
         Tab::Checksums,
+        Tab::Passwords,
     ];
 
     fn label(self) -> &'static str {
@@ -49,6 +56,8 @@ impl Tab {
             Tab::Sign => "✍ Sign",
             Tab::Verify => "✅ Verify",
             Tab::Checksums => "#️ Checksums",
+            Tab::Passwords => "🔐 Passwords",
+            Tab::Keyserver => "🌐 Keyserver",
         }
     }
 }
@@ -58,6 +67,8 @@ impl Tab {
 struct Settings {
     dark: bool,
     tab: Tab,
+    /// Keyserver URL; empty means GnuPG's own setting.
+    keyserver: String,
 }
 
 impl Default for Settings {
@@ -65,6 +76,7 @@ impl Default for Settings {
         Self {
             dark: true,
             tab: Tab::Keys,
+            keyserver: keyserver::DEFAULT_SERVER.to_string(),
         }
     }
 }
@@ -92,6 +104,8 @@ pub struct App {
     sign: SignTab,
     verify: VerifyTab,
     checksums: ChecksumsTab,
+    passwords: PasswordsTab,
+    keyserver_tab: KeyserverTab,
 }
 
 impl App {
@@ -102,6 +116,7 @@ impl App {
             .unwrap_or_default();
         theme::apply(&cc.egui_ctx, settings.dark);
 
+        let keyserver_tab = KeyserverTab::with_server(settings.keyserver.clone());
         let gpg = Gpg::new();
         let gpg_version = gpg.version();
         let mut app = Self {
@@ -119,6 +134,8 @@ impl App {
             sign: SignTab::default(),
             verify: VerifyTab::default(),
             checksums: ChecksumsTab::default(),
+            passwords: PasswordsTab::default(),
+            keyserver_tab,
         };
         if let Err(e) = &app.gpg_version {
             app.notices.push(Notice::Error(e.clone()));
@@ -238,7 +255,7 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.heading(format!("OpenPGP Manager {VERSION}"));
                     ui.label(
-                        "Desktop app for your GnuPG keyring: keys, encrypt, decrypt, sign, verify and checksums.",
+                        "Desktop app for your GnuPG keyring: keys, encrypt, decrypt, sign, verify, keyservers, checksums and passwords.",
                     );
                     if let Ok(v) = &self.gpg_version {
                         ui.colored_label(theme::muted(dark), format!("Using {v}"));
@@ -330,6 +347,8 @@ impl eframe::App for App {
                 ctx: ctx.clone(),
                 now: time::now(),
             };
+            // Keyserver jobs finish (and refresh the keyring) on any tab.
+            self.keyserver_tab.poll(&mut env);
             match self.settings.tab {
                 // The Keys tab manages its own scroll areas (table + details).
                 Tab::Keys => self.keys_tab.show(ui, &mut env),
@@ -343,6 +362,8 @@ impl eframe::App for App {
                             Tab::Sign => self.sign.show(ui, &mut env),
                             Tab::Verify => self.verify.show(ui, &mut env),
                             Tab::Checksums => self.checksums.show(ui, &mut env),
+                            Tab::Passwords => self.passwords.show(ui, &mut env),
+                            Tab::Keyserver => self.keyserver_tab.show(ui, &mut env),
                             Tab::Keys => {}
                         });
                 }
@@ -354,6 +375,10 @@ impl eframe::App for App {
                 Event::RefreshKeys => self.refresh_keys(ctx),
                 Event::Info(t) => self.notices.push(Notice::Info(t, Instant::now())),
                 Event::Error(t) => self.notices.push(Notice::Error(t)),
+                Event::OpenKeyserver(fpr) => {
+                    self.settings.tab = Tab::Keyserver;
+                    self.keyserver_tab.select_key(fpr);
+                }
             }
         }
         // Keep the list short.
@@ -364,6 +389,7 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.settings.keyserver = self.keyserver_tab.server.clone();
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
 }
