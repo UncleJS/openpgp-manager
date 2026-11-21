@@ -1,0 +1,33 @@
+[package]
+name = "openpgp-manager"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["UncleJS"]
+description = "Desktop app to manage a GnuPG keyring and encrypt, decrypt, sign, verify and checksum files"
+publish = false
+
+[lib]
+name = "openpgp_manager"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openpgp-manager"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", features = ["persistence"] }
+egui_extras = { version = "0.31", features = ["datepicker", "serde"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+sha1 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4

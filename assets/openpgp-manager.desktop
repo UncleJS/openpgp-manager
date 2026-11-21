@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=OpenPGP Manager
+GenericName=OpenPGP Key Manager
+Comment=Manage OpenPGP keys, encrypt, decrypt, sign and verify files with GnuPG, and create and confirm file checksums
+Exec=openpgp-manager
+Icon=application-pgp-keys
+Terminal=false
+Categories=Utility;Security;
+Keywords=gpg;gnupg;pgp;openpgp;encryption;keys;
+StartupNotify=true

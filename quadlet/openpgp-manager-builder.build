@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+#
+# Quadlet build unit for the openpgp-manager builder image.
+# Quadlet generates openpgp-manager-builder-build.service (Type=oneshot,
+# RemainAfterExit=yes). Because it stays "active" after a successful build,
+# a plain "start" does nothing on later runs; scripts/build.sh uses
+# "systemctl --user restart" so every call really rebuilds (with layer cache).
+#
+# @REPO_DIR@ is replaced with the absolute repo path by scripts/install.sh
+# when the unit is copied to ~/.config/containers/systemd/.
+
+[Unit]
+Description=Build the openpgp-manager builder image (compile + test)
+
+[Build]
+ImageTag=localhost/openpgp-manager-builder:latest
+File=@REPO_DIR@/Containerfile
+SetWorkingDirectory=@REPO_DIR@
+Label=app=openpgp-manager
+
+[Service]
+TimeoutStartSec=3600

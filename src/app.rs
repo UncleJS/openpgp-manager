@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
+
+//! Top-level application: tabs, theme toggle, notices, footer.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, RichText};
+use serde::{Deserialize, Serialize};
+
+use crate::gpg::{ops, Gpg, Key};
+use crate::task::{take_result, Task};
+use crate::theme;
+use crate::time;
+use crate::ui::crypto::{DecryptTab, EncryptTab, SignTab, VerifyTab};
+use crate::ui::hash::ChecksumsTab;
+use crate::ui::keys::KeysTab;
+use crate::ui::{Env, Event};
+
+const INFO_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Tab {
+    #[default]
+    Keys,
+    Encrypt,
+    Decrypt,
+    Sign,
+    Verify,
+    Checksums,
+}
+
+impl Tab {
+    const ALL: [Tab; 6] = [
+        Tab::Keys,
+        Tab::Encrypt,
+        Tab::Decrypt,
+        Tab::Sign,
+        Tab::Verify,
+        Tab::Checksums,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Keys => "🔑 Keys",
+            Tab::Encrypt => "🔒 Encrypt",
+            Tab::Decrypt => "🔓 Decrypt",
+            Tab::Sign => "✍ Sign",
+            Tab::Verify => "✅ Verify",
+            Tab::Checksums => "#️ Checksums",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    dark: bool,
+    tab: Tab,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            tab: Tab::Keys,
+        }
+    }
+}
+
+enum Notice {
+    Info(String, Instant),
+    Error(String),
+}
+
+pub struct App {
+    settings: Settings,
+    gpg: Gpg,
+    gpg_version: Result<String, String>,
+    keys: Vec<Key>,
+    keys_task: Option<Task<Result<Vec<Key>, String>>>,
+    /// A refresh was requested while a listing was running.
+    refresh_pending: bool,
+    notices: Vec<Notice>,
+
+    keys_tab: KeysTab,
+    encrypt: EncryptTab,
+    decrypt: DecryptTab,
+    sign: SignTab,
+    verify: VerifyTab,
+    checksums: ChecksumsTab,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings: Settings = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
+            .unwrap_or_default();
+        theme::apply(&cc.egui_ctx, settings.dark);
+
+        let gpg = Gpg::new();
+        let gpg_version = gpg.version();
+        let mut app = Self {
+            settings,
+            gpg,
+            gpg_version,
+            keys: Vec::new(),
+            keys_task: None,
+            refresh_pending: false,
+            notices: Vec::new(),
+            keys_tab: KeysTab::default(),
+            encrypt: EncryptTab::default(),
+            decrypt: DecryptTab::default(),
+            sign: SignTab::default(),
+            verify: VerifyTab::default(),
+            checksums: ChecksumsTab::default(),
+        };
+        if let Err(e) = &app.gpg_version {
+            app.notices.push(Notice::Error(e.clone()));
+        } else {
+            app.refresh_keys(&cc.egui_ctx);
+        }
+        app
+    }
+
+    fn refresh_keys(&mut self, ctx: &egui::Context) {
+        if self.keys_task.is_some() {
+            // The running listing may predate the change; list again after it.
+            self.refresh_pending = true;
+            return;
+        }
+        let gpg = self.gpg.clone();
+        self.keys_task = Some(Task::spawn(ctx, move || ops::list_keys(&gpg)));
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let finished = match take_result(&mut self.keys_task) {
+            Some(Ok(keys)) => {
+                self.keys = keys;
+                true
+            }
+            Some(Err(e)) => {
+                self.notices.push(Notice::Error(e));
+                true
+            }
+            None => false,
+        };
+        if finished && self.refresh_pending {
+            self.refresh_pending = false;
+            self.refresh_keys(ctx);
+        }
+        self.notices.retain(|n| match n {
+            Notice::Info(_, t) => t.elapsed() < INFO_TIMEOUT,
+            Notice::Error(_) => true,
+        });
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("OpenPGP Manager").strong().size(17.0));
+                ui.separator();
+                for t in Tab::ALL {
+                    ui.selectable_value(&mut self.settings.tab, t, RichText::new(t.label()).size(15.0));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (icon, tip) = if self.settings.dark {
+                        ("☀ Light", "Switch to the light theme")
+                    } else {
+                        ("🌙 Dark", "Switch to the dark theme")
+                    };
+                    if ui.button(icon).on_hover_text(tip).clicked() {
+                        self.settings.dark = !self.settings.dark;
+                        theme::apply(ctx, self.settings.dark);
+                    }
+                    let loading = self.keys_task.is_some();
+                    if ui
+                        .add_enabled(!loading, egui::Button::new("⟳ Refresh"))
+                        .on_hover_text("Reload the keyring")
+                        .clicked()
+                    {
+                        self.refresh_keys(ctx);
+                    }
+                    if loading {
+                        ui.spinner();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+    }
+
+    fn footer(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let dark = self.settings.dark;
+                ui.colored_label(theme::muted(dark), "© 2026 UncleJS — Licensed under");
+                ui.hyperlink_to("AGPL-3.0-or-later", "https://www.gnu.org/licenses/agpl-3.0.txt");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let home = self
+                        .gpg
+                        .homedir()
+                        .map(|p| p.display().to_string())
+                        .or_else(|| std::env::var("GNUPGHOME").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "~/.gnupg".into());
+                    let text = match &self.gpg_version {
+                        Ok(v) => format!("{v} · {home} · {} keys", self.keys.len()),
+                        Err(_) => "gpg not available".into(),
+                    };
+                    ui.colored_label(theme::muted(dark), text);
+                });
+            });
+        });
+    }
+
+    fn notices_ui(&mut self, ui: &mut egui::Ui) {
+        if self.notices.is_empty() {
+            return;
+        }
+        let dark = self.settings.dark;
+        let mut remove = None;
+        for (i, n) in self.notices.iter().enumerate() {
+            let (color, text) = match n {
+                Notice::Info(t, _) => (theme::good(dark), t.as_str()),
+                Notice::Error(t) => (theme::bad(dark), t.as_str()),
+            };
+            egui::Frame::group(ui.style())
+                .stroke(egui::Stroke::new(1.0_f32, color))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if ui.small_button("✖").on_hover_text("Dismiss").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                            });
+                        });
+                    });
+                });
+        }
+        if let Some(i) = remove {
+            self.notices.remove(i);
+        }
+        ui.add_space(4.0);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        if self.notices.iter().any(|n| matches!(n, Notice::Info(..))) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        self.top_bar(ctx);
+        self.footer(ctx);
+
+        let mut events = Vec::new();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.notices_ui(ui);
+            let mut env = Env {
+                gpg: &self.gpg,
+                keys: &self.keys,
+                keys_loading: self.keys_task.is_some(),
+                events: &mut events,
+                ctx: ctx.clone(),
+                now: time::now(),
+            };
+            match self.settings.tab {
+                // The Keys tab manages its own scroll areas (table + details).
+                Tab::Keys => self.keys_tab.show(ui, &mut env),
+                tab => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("tab_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match tab {
+                            Tab::Encrypt => self.encrypt.show(ui, &mut env),
+                            Tab::Decrypt => self.decrypt.show(ui, &mut env),
+                            Tab::Sign => self.sign.show(ui, &mut env),
+                            Tab::Verify => self.verify.show(ui, &mut env),
+                            Tab::Checksums => self.checksums.show(ui, &mut env),
+                            Tab::Keys => {}
+                        });
+                }
+            }
+        });
+
+        for e in events {
+            match e {
+                Event::RefreshKeys => self.refresh_keys(ctx),
+                Event::Info(t) => self.notices.push(Notice::Info(t, Instant::now())),
+                Event::Error(t) => self.notices.push(Notice::Error(t)),
+            }
+        }
+        // Keep the list short.
+        if self.notices.len() > 5 {
+            let drop = self.notices.len() - 5;
+            self.notices.drain(..drop);
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
