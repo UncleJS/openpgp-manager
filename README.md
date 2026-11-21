@@ -1,7 +1,7 @@
 # OpenPGP Manager
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-egui%2Feframe-orange.svg)](https://www.rust-lang.org)
 [![egui](https://img.shields.io/badge/GUI-egui-blueviolet.svg)](https://github.com/emilk/egui)
 [![GnuPG](https://img.shields.io/badge/GnuPG-2.2%2B-green.svg)](https://gnupg.org)

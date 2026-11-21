@@ -1,7 +1,7 @@
 # Changelog
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-E05735.svg)](https://keepachangelog.com/en/1.1.0/)
 [![SemVer](https://img.shields.io/badge/versioning-SemVer-3f4551.svg)](https://semver.org/spec/v2.0.0.html)
 
@@ -12,10 +12,15 @@ How to maintain: add every user-visible change under `[Unreleased]` in the match
 ## Table of Contents
 
 - [Unreleased](#unreleased)
+- [0.3.0 - 2026-11-21](#030---2026-11-21)
 - [0.2.0 - 2026-11-21](#020---2026-11-21)
 - [0.1.0 - 2026-11-21](#010---2026-11-21)
 
 ## [Unreleased]
+
+[↑ Back to TOC](#table-of-contents)
+
+## [0.3.0] - 2026-11-21
 
 ### Added
 
