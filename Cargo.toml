@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.31", features = ["persistence"] }
-egui_extras = { version = "0.31", features = ["datepicker", "serde"] }
+egui_extras = { version = "0.31", features = ["serde"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

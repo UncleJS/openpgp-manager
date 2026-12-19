@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText};
 
-use crate::gpg::{SigInfo, SigStatus};
+use crate::gpg::{SigInfo, SigVerdict};
 use crate::task::{take_done, Task};
 use crate::theme;
 use crate::time;
@@ -54,13 +54,16 @@ pub fn save_data(
     suggested: PathBuf,
     data: Vec<u8>,
 ) -> Task<Result<Option<PathBuf>, String>> {
+    // The data may be secret (decrypted text): overwrite it when the task
+    // is done with it, whether it was saved, cancelled or failed.
+    let data = zeroize::Zeroizing::new(data);
     let mut d = dialog(title, Some(&suggested));
     if let Some(name) = suggested.file_name() {
         d = d.set_file_name(name.to_string_lossy());
     }
     Task::spawn(ctx, move || match d.save_file() {
         None => Ok(None),
-        Some(p) => std::fs::write(&p, &data)
+        Some(p) => std::fs::write(&p, data.as_slice())
             .map(|_| Some(p.clone()))
             .map_err(|e| format!("Could not write {}: {e}", p.display())),
     })
@@ -126,6 +129,43 @@ pub struct FileIo {
     overwrite_for: Option<PathBuf>,
     pick_in: Option<Task<Option<PathBuf>>>,
     pick_out: Option<Task<Option<PathBuf>>>,
+    /// File-system checks for the current (input, output) pair, so they do
+    /// not run on every frame.
+    checks: Option<PathChecks>,
+}
+
+/// Cached results of the file-system checks in [`FileIo::ui`].
+struct PathChecks {
+    input: PathBuf,
+    output: PathBuf,
+    /// egui time (seconds) when the checks ran.
+    at: f64,
+    input_is_file: bool,
+    same: bool,
+    output_is_symlink: bool,
+    output_exists: bool,
+}
+
+/// Re-check the file system at most this often (seconds) while the paths
+/// stay the same, so e.g. an output file written meanwhile is noticed.
+const PATH_CHECK_MAX_AGE: f64 = 1.0;
+
+impl PathChecks {
+    fn run(input: &Path, output: &Path, at: f64) -> Self {
+        Self {
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+            at,
+            input_is_file: input.is_file(),
+            same: same_file(input, output),
+            output_is_symlink: output.is_symlink(),
+            output_exists: output.exists() || output.is_symlink(),
+        }
+    }
+
+    fn is_fresh(&self, input: &Path, output: &Path, now: f64) -> bool {
+        self.input == input && self.output == output && (now - self.at).abs() < PATH_CHECK_MAX_AGE
+    }
 }
 
 impl FileIo {
@@ -138,6 +178,13 @@ impl FileIo {
     pub fn reset_output(&mut self) {
         self.custom_output = None;
         self.overwrite_for = None;
+        self.checks = None;
+    }
+
+    /// Forget the cached file checks (e.g. after an operation wrote the
+    /// output file), so the next frame looks at the file system again.
+    pub fn invalidate_checks(&mut self) {
+        self.checks = None;
     }
 
     /// Draws the rows. Returns `(input, output)` when both are valid.
@@ -194,19 +241,32 @@ impl FileIo {
             });
 
         let (input, output) = (self.input.clone()?, self.output(&default_out)?);
-        if !input.is_file() {
+        let now = ui.input(|i| i.time);
+        if !self
+            .checks
+            .as_ref()
+            .is_some_and(|c| c.is_fresh(&input, &output, now))
+        {
+            self.checks = Some(PathChecks::run(&input, &output, now));
+        }
+        let Some(c) = self.checks.as_ref() else {
+            return None;
+        };
+        let (input_is_file, same, output_is_symlink, output_exists) =
+            (c.input_is_file, c.same, c.output_is_symlink, c.output_exists);
+        if !input_is_file {
             ui.colored_label(theme::bad(dark), "The input file does not exist.");
             return None;
         }
-        if same_file(&input, &output) {
+        if same {
             ui.colored_label(theme::bad(dark), "Output file must differ from the input file.");
             return None;
         }
-        if output.is_symlink() {
+        if output_is_symlink {
             ui.colored_label(theme::bad(dark), "The output path is a symbolic link; choose another file.");
             return None;
         }
-        if output.exists() {
+        if output_exists {
             let mut ok = self.overwrite_for.as_deref() == Some(output.as_path());
             ui.horizontal(|ui| {
                 ui.colored_label(theme::warn(dark), "⚠ The output file already exists.");
@@ -306,15 +366,18 @@ pub fn error_box(ui: &mut egui::Ui, msg: &str) {
     });
 }
 
+/// One card per signature. Colour and headline are trust-aware: a good
+/// signature is only green when the key is fully or ultimately trusted.
 pub fn sig_cards(ui: &mut egui::Ui, sigs: &[SigInfo]) {
     let dark = theme::is_dark(ui);
     for s in sigs {
-        let (color, icon) = match s.status {
-            SigStatus::Good => (theme::good(dark), "✔"),
-            st if st.is_warning() => (theme::warn(dark), "⚠"),
-            _ => (theme::bad(dark), "✘"),
+        let verdict = s.verdict();
+        let color = match verdict {
+            SigVerdict::Good => theme::good(dark),
+            SigVerdict::Warning => theme::warn(dark),
+            SigVerdict::Bad => theme::bad(dark),
         };
-        banner(ui, color, &format!("{icon} {}", s.status.label()), |ui| {
+        banner(ui, color, &format!("{} {}", verdict.icon(), s.title()), |ui| {
             egui::Grid::new(ui.next_auto_id()).num_columns(2).show(ui, |ui| {
                 if !s.uid.is_empty() {
                     ui.label("Signer:");

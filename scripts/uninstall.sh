@@ -129,8 +129,11 @@ if [[ "${HAVE_PODMAN}" -eq 1 ]]; then
         log "Removed image ${IMAGE}."
     fi
     podman image prune -a -f --filter "label=${LABEL}" >/dev/null || true
-    podman image prune -f --filter "label=${LABEL}" >/dev/null || true
+    podman image prune -f --filter "dangling=true" --filter "label=${LABEL}" >/dev/null || true
     log "Pruned labelled intermediate/dangling build layers."
+    # Unlabelled dangling images (e.g. from a build that failed before the
+    # Containerfile's LABEL step) cannot be tied to this repo reliably, and
+    # pruning them would risk other projects' images, so they are NOT removed.
     log "Note: no separate buildah build cache is used ('podman build' caches as"
     log "      labelled intermediate images, pruned above); 'podman system prune'"
     log "      is deliberately not used because it cannot be scoped to this repo."
@@ -242,7 +245,7 @@ if [[ "${HAVE_PODMAN}" -eq 1 ]]; then
     [[ -n "${out}" ]] && add "pods: ${out//$'\n'/ }"
     out="$(podman images --filter "label=${LABEL}" --format '{{.ID}} {{.Repository}}:{{.Tag}}')"
     [[ -n "${out}" ]] && add "images (label): ${out//$'\n'/, }"
-    out="$(podman images --format '{{.Repository}}:{{.Tag}}' | grep -F "${APP_NAME}" || true)"
+    out="$(podman images --format '{{.Repository}}:{{.Tag}}' | grep -E "^localhost/${APP_NAME}-builder(:|$)" || true)"
     [[ -n "${out}" ]] && add "images (name): ${out//$'\n'/ }"
     if [[ "${BASE_REMOVED}" -eq 1 ]] && podman image exists "${BASE_IMAGE}"; then
         add "base image ${BASE_IMAGE}"

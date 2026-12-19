@@ -7,15 +7,37 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText};
+use zeroize::Zeroize;
 
 use super::widgets::{self, FileIo, IoMode};
 use super::Env;
 use crate::gpg::ops::{self, EncryptOptions, OpResult, SignMode, Sink, Source};
-use crate::gpg::Gpg;
+use crate::gpg::{Gpg, SigVerdict};
 use crate::task::{take_result, Task};
 use crate::theme;
 
 // ---------- shared operation runner / result view ----------
+
+/// Text results larger than this are not laid out on screen (only saved).
+const SHOW_MAX: usize = 256 * 1024;
+
+/// Multiline monospace input like [`widgets::input_text`], returning whether it was edited.
+fn input_text_changed(ui: &mut egui::Ui, text: &mut String, hint: &str, rows: usize) -> bool {
+    egui::ScrollArea::vertical()
+        .id_salt(ui.next_auto_id())
+        .max_height(rows as f32 * 16.0 + 10.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text(hint)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(rows),
+            )
+            .changed()
+        })
+        .inner
+}
 
 #[derive(Default)]
 struct OpView {
@@ -23,11 +45,47 @@ struct OpView {
     result: Option<Result<OpResult, String>>,
     save: Option<Task<Result<Option<PathBuf>, String>>>,
     saved_to: Option<PathBuf>,
+    /// Bumped by [`OpView::discard_running`]; a result from a run started
+    /// under an older generation is wiped instead of shown.
+    gen: u64,
+    /// Generation the running task was started under.
+    task_gen: u64,
+}
+
+/// Overwrite in-memory output data of a result that is being dropped.
+fn wipe_result(r: Result<OpResult, String>) {
+    if let Ok(mut r) = r {
+        if let Some(d) = r.data.as_mut() {
+            d.zeroize();
+        }
+    }
 }
 
 impl OpView {
     fn running(&self) -> bool {
         self.task.is_some()
+    }
+
+    /// Running, or a save of the current result is still pending. A new run
+    /// waits for both, so a pending save never attaches to a newer result.
+    fn busy(&self) -> bool {
+        self.task.is_some() || self.save.is_some()
+    }
+
+    /// Whether there is in-memory output data to show.
+    fn has_data(&self) -> bool {
+        matches!(&self.result, Some(Ok(r)) if r.data.is_some())
+    }
+
+    /// Forget the result, overwriting in-memory output data first.
+    fn clear(&mut self) {
+        if let Some(Ok(r)) = self.result.as_mut() {
+            if let Some(d) = r.data.as_mut() {
+                d.zeroize();
+            }
+        }
+        self.result = None;
+        self.saved_to = None;
     }
 
     fn start(
@@ -37,24 +95,58 @@ impl OpView {
         f: impl FnOnce(&Gpg) -> Result<OpResult, String> + Send + 'static,
     ) {
         let gpg = gpg.clone();
-        self.result = None;
-        self.saved_to = None;
+        self.clear();
+        self.task_gen = self.gen;
         self.task = Some(Task::spawn(ctx, move || f(&gpg)));
     }
 
-    fn poll(&mut self, env: &mut Env) {
+    /// The running task's result (if any) must not be shown: it is wiped
+    /// when it arrives. The task itself keeps running, since killing gpg
+    /// mid-write is worse than letting it finish.
+    fn discard_running(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+    }
+
+    /// Collect and wipe the result of a discarded run, if it has finished.
+    /// Cheap; can be called every frame from any tab.
+    fn drop_stale(&mut self) {
+        if self.task.is_some() && self.task_gen != self.gen {
+            if let Some(r) = take_result(&mut self.task) {
+                wipe_result(r);
+            }
+        }
+    }
+
+    /// Collect finished work. Returns `true` when a run's result arrived
+    /// (shown or discarded), e.g. so the caller can re-check output files.
+    fn poll(&mut self, env: &mut Env) -> bool {
+        let mut arrived = false;
         if let Some(r) = take_result(&mut self.task) {
-            self.result = Some(r);
+            arrived = true;
+            if self.task_gen == self.gen {
+                self.result = Some(r);
+            } else {
+                wipe_result(r);
+            }
         }
         match take_result(&mut self.save) {
             Some(Ok(Some(p))) => self.saved_to = Some(p),
             Some(Err(e)) => env.error(e),
             _ => {}
         }
+        arrived
     }
 
     /// Show the result. `save_name` is the suggested file name for text output.
-    fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, what: &str, save_name: &str) {
+    /// `decrypt` adds a note when the input turned out not to be encrypted.
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        what: &str,
+        save_name: &str,
+        decrypt: bool,
+    ) {
         if self.running() {
             widgets::busy(ui, what);
             return;
@@ -68,8 +160,24 @@ impl OpView {
                 if !r.signatures.is_empty() {
                     widgets::sig_cards(ui, &r.signatures);
                 }
+                if decrypt && !r.was_encrypted {
+                    widgets::banner(
+                        ui,
+                        theme::warn(dark),
+                        "⚠ The input was not encrypted",
+                        |ui| {
+                            ui.label("It was only signed or plain OpenPGP data, so it was never confidential.");
+                        },
+                    );
+                }
+                let sigs_ok = r.signatures.iter().all(|s| s.verdict() == SigVerdict::Good);
                 if let Some(p) = &r.written {
-                    widgets::banner(ui, theme::good(dark), "✔ Done", |ui| {
+                    let (color, title) = if sigs_ok {
+                        (theme::good(dark), "✔ Done")
+                    } else {
+                        (theme::warn(dark), "⚠ Done — check the signature above")
+                    };
+                    widgets::banner(ui, color, title, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Written to");
                             ui.monospace(widgets::path_text(p));
@@ -78,17 +186,23 @@ impl OpView {
                 }
                 if let Some(data) = &r.data {
                     let mut wants_save = false;
-                    match std::str::from_utf8(data) {
-                        Ok(text) => {
+                    let text = if data.len() <= SHOW_MAX {
+                        std::str::from_utf8(data).ok()
+                    } else {
+                        None
+                    };
+                    match text {
+                        Some(text) => {
                             ui.label(RichText::new("Result").strong());
                             wants_save = widgets::output_text(ui, text, 14);
                         }
-                        Err(_) => {
+                        None => {
                             ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "The result is binary data ({} bytes).",
-                                    data.len()
-                                ));
+                                ui.label(if data.len() > SHOW_MAX {
+                                    format!("{} bytes — too large to display, use Save…", data.len())
+                                } else {
+                                    format!("The result is binary data ({} bytes).", data.len())
+                                });
                                 wants_save = ui.button("💾 Save…").clicked();
                             });
                         }
@@ -109,6 +223,15 @@ impl OpView {
 fn run_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     let b = theme::primary_button(ui, label);
     ui.add_enabled(enabled, b).clicked()
+}
+
+/// Source and sink for a run: the picked files, or the text in memory.
+/// The text is copied only here, when the user clicks Run.
+fn io_for(file: Option<(PathBuf, PathBuf)>, text: &str) -> (Source, Sink) {
+    match file {
+        Some((i, o)) => (Source::File(i), Sink::File(o)),
+        None => (Source::Text(text.as_bytes().to_vec()), Sink::Memory),
+    }
 }
 
 fn strip_pgp_ext(p: &Path) -> PathBuf {
@@ -152,7 +275,10 @@ impl Default for EncryptTab {
 
 impl EncryptTab {
     pub fn show(&mut self, ui: &mut egui::Ui, env: &mut Env) {
-        self.op.poll(env);
+        if self.op.poll(env) {
+            // The run may have written the output file: ask before overwriting it again.
+            self.file.invalidate_checks();
+        }
         let dark = theme::is_dark(ui);
         ui.heading("Encrypt");
         ui.label("Encrypt text or a file so only the chosen recipients can read it.");
@@ -236,11 +362,11 @@ impl EncryptTab {
 
         ui.add_space(6.0);
         widgets::mode_toggle(ui, &mut self.mode);
-        let ready_source: Option<(Source, Sink)> = match self.mode {
+        // Only the file paths are prepared each frame; text is copied on Run.
+        let ready_file: Option<(PathBuf, PathBuf)> = match self.mode {
             IoMode::Text => {
                 widgets::input_text(ui, &mut self.text, "Text to encrypt…", 8);
-                (!self.text.is_empty())
-                    .then(|| (Source::Text(self.text.as_bytes().to_vec()), Sink::Memory))
+                None
             }
             IoMode::File => {
                 if ui
@@ -254,28 +380,30 @@ impl EncryptTab {
                     .ui(ui, &env.ctx, "File to encrypt:", |p| {
                         widgets::with_added_ext(p, if armor { "asc" } else { "gpg" })
                     })
-                    .map(|(i, o)| (Source::File(i), Sink::File(o)))
             }
+        };
+        let ready = match self.mode {
+            IoMode::Text => !self.text.is_empty(),
+            IoMode::File => ready_file.is_some(),
         };
 
         ui.add_space(6.0);
-        let can_run = ready_source.is_some()
+        let can_run = ready
             && !self.recipients.is_empty()
             && (!self.sign || self.signer.is_some())
-            && !self.op.running();
+            && !self.op.busy();
         if run_button(ui, "🔒 Encrypt", can_run) {
-            if let Some((source, sink)) = ready_source {
-                let opts = EncryptOptions {
-                    recipients: self.recipients.iter().cloned().collect(),
-                    armor: self.armor,
-                    trust_always: self.trust_always,
-                    sign_with: if self.sign { self.signer.clone() } else { None },
-                };
-                self.op
-                    .start(&env.ctx, env.gpg, move |g| ops::encrypt(g, &source, &sink, &opts));
-            }
+            let (source, sink) = io_for(ready_file, &self.text);
+            let opts = EncryptOptions {
+                recipients: self.recipients.iter().cloned().collect(),
+                armor: self.armor,
+                trust_always: self.trust_always,
+                sign_with: if self.sign { self.signer.clone() } else { None },
+            };
+            self.op
+                .start(&env.ctx, env.gpg, move |g| ops::encrypt(g, &source, &sink, &opts));
         }
-        self.op.show(ui, &env.ctx, "Encrypting", "message.asc");
+        self.op.show(ui, &env.ctx, "Encrypting", "message.asc", false);
     }
 }
 
@@ -291,30 +419,56 @@ pub struct DecryptTab {
 
 impl DecryptTab {
     pub fn show(&mut self, ui: &mut egui::Ui, env: &mut Env) {
-        self.op.poll(env);
+        if self.op.poll(env) {
+            // The run may have written the output file: ask before overwriting it again.
+            self.file.invalidate_checks();
+        }
         ui.heading("Decrypt");
         ui.label("Decrypt a message or file that was encrypted to one of your keys. Signatures inside are checked too.");
         ui.add_space(6.0);
         widgets::mode_toggle(ui, &mut self.mode);
-        let ready = match self.mode {
+        let ready_file = match self.mode {
             IoMode::Text => {
                 widgets::input_text(ui, &mut self.text, "-----BEGIN PGP MESSAGE-----", 10);
-                (!self.text.trim().is_empty())
-                    .then(|| (Source::Text(self.text.as_bytes().to_vec()), Sink::Memory))
+                None
             }
-            IoMode::File => self
-                .file
-                .ui(ui, &env.ctx, "Encrypted file:", strip_pgp_ext)
-                .map(|(i, o)| (Source::File(i), Sink::File(o))),
+            IoMode::File => self.file.ui(ui, &env.ctx, "Encrypted file:", strip_pgp_ext),
+        };
+        let ready = match self.mode {
+            IoMode::Text => !self.text.trim().is_empty(),
+            IoMode::File => ready_file.is_some(),
         };
         ui.add_space(6.0);
-        if run_button(ui, "🔓 Decrypt", ready.is_some() && !self.op.running()) {
-            if let Some((source, sink)) = ready {
-                self.op
-                    .start(&env.ctx, env.gpg, move |g| ops::decrypt(g, &source, &sink));
+        if run_button(ui, "🔓 Decrypt", ready && !self.op.busy()) {
+            let (source, sink) = io_for(ready_file, &self.text);
+            self.op
+                .start(&env.ctx, env.gpg, move |g| ops::decrypt(g, &source, &sink));
+        }
+        self.op.show(ui, &env.ctx, "Decrypting", "decrypted.txt", true);
+        if self.op.has_data() && !self.op.running() {
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(self.op.save.is_none(), egui::Button::new("🧹 Clear output"))
+                .on_hover_text("Wipe the decrypted text from memory.")
+                .on_disabled_hover_text("Waiting for the save to finish")
+                .clicked()
+            {
+                self.op.clear();
             }
         }
-        self.op.show(ui, &env.ctx, "Decrypting", "decrypted.txt");
+    }
+
+    /// Wipe decrypted output from memory (called when the user leaves the
+    /// tab). A decrypt still running is discarded when it finishes.
+    pub fn wipe_secrets(&mut self) {
+        self.op.clear();
+        self.op.discard_running();
+    }
+
+    /// Wipe the result of a decrypt discarded by [`Self::wipe_secrets`] as
+    /// soon as it finishes, even while another tab is shown.
+    pub fn drop_stale_results(&mut self) {
+        self.op.drop_stale();
     }
 }
 
@@ -346,7 +500,10 @@ impl Default for SignTab {
 
 impl SignTab {
     pub fn show(&mut self, ui: &mut egui::Ui, env: &mut Env) {
-        self.op.poll(env);
+        if self.op.poll(env) {
+            // The run may have written the output file: ask before overwriting it again.
+            self.file.invalidate_checks();
+        }
         ui.heading("Sign");
         ui.label("Sign text or a file with one of your secret keys so others can verify it came from you.");
         ui.add_space(6.0);
@@ -366,17 +523,11 @@ impl SignTab {
 
         ui.add_space(6.0);
         widgets::mode_toggle(ui, &mut self.mode);
-        let ready = match self.mode {
+        let ready_file: Option<(PathBuf, PathBuf)> = match self.mode {
             IoMode::Text => {
                 ui.label("Text is clearsigned: it stays readable, with the signature around it.");
                 widgets::input_text(ui, &mut self.text, "Text to sign…", 8);
-                (!self.text.is_empty()).then(|| {
-                    (
-                        Source::Text(self.text.as_bytes().to_vec()),
-                        Sink::Memory,
-                        SignMode::Clearsign,
-                    )
-                })
+                None
             }
             IoMode::File => {
                 let before = (self.file_mode, self.armor);
@@ -402,21 +553,29 @@ impl SignTab {
                         };
                         widgets::with_added_ext(p, ext)
                     })
-                    .map(|(i, o)| (Source::File(i), Sink::File(o), mode))
             }
+        };
+        let ready = match self.mode {
+            IoMode::Text => !self.text.is_empty(),
+            IoMode::File => ready_file.is_some(),
         };
 
         ui.add_space(6.0);
-        let can_run = ready.is_some() && self.signer.is_some() && !self.op.running();
+        let can_run = ready && self.signer.is_some() && !self.op.busy();
         if run_button(ui, "✍ Sign", can_run) {
-            if let (Some((source, sink, mode)), Some(signer)) = (ready, self.signer.clone()) {
+            let mode = match self.mode {
+                IoMode::Text => SignMode::Clearsign,
+                IoMode::File => self.file_mode,
+            };
+            let (source, sink) = io_for(ready_file, &self.text);
+            if let Some(signer) = self.signer.clone() {
                 let armor = self.armor;
                 self.op.start(&env.ctx, env.gpg, move |g| {
                     ops::sign(g, &source, &sink, &signer, mode, armor)
                 });
             }
         }
-        self.op.show(ui, &env.ctx, "Signing", "signed.asc");
+        self.op.show(ui, &env.ctx, "Signing", "signed.asc", false);
     }
 }
 
@@ -431,7 +590,11 @@ pub struct VerifyTab {
     pick_sig: Option<Task<Option<PathBuf>>>,
     pick_data: Option<Task<Option<PathBuf>>>,
     task: Option<Task<Result<ops::Verified, String>>>,
+    /// Input generation the running task was started for.
+    task_gen: u64,
     result: Option<Result<ops::Verified, String>>,
+    /// Bumped on every input change; results of older inputs are dropped.
+    gen: u64,
 }
 
 /// For a detached `x.sig` / `x.asc` suggest `x` if it exists. Armored files
@@ -465,41 +628,57 @@ fn contains_embedded_content(path: &Path) -> bool {
 }
 
 impl VerifyTab {
+    /// The input changed: any shown or pending result no longer applies.
+    fn input_changed(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        self.result = None;
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, env: &mut Env) {
         if let Some(r) = take_result(&mut self.task) {
-            self.result = Some(r);
+            if self.task_gen == self.gen {
+                self.result = Some(r);
+            }
         }
         if let Some(Ok(Some(p))) = crate::task::take_done(&mut self.pick_sig) {
             // Always re-guess: a data file from a previous signature is wrong here.
             self.data_file = guess_data_file(&p);
             self.sig_file = Some(p);
-            self.result = None;
+            self.input_changed();
         }
         if let Some(Ok(Some(p))) = crate::task::take_done(&mut self.pick_data) {
             self.data_file = Some(p);
-            self.result = None;
+            self.input_changed();
         }
         let dark = theme::is_dark(ui);
+        let running = self.task.is_some();
 
         ui.heading("Verify");
         ui.label("Check a signature: clearsigned text, a signed file, or a file plus its detached signature.");
         ui.add_space(6.0);
+        let mode_before = self.mode;
         widgets::mode_toggle(ui, &mut self.mode);
+        if self.mode != mode_before {
+            self.input_changed();
+        }
 
-        let ready: Option<(Source, Option<PathBuf>)> = match self.mode {
+        // Only paths are prepared each frame; text is copied on Run.
+        let ready: Option<Option<(PathBuf, Option<PathBuf>)>> = match self.mode {
             IoMode::Text => {
-                widgets::input_text(ui, &mut self.text, "-----BEGIN PGP SIGNED MESSAGE-----", 10);
-                (!self.text.trim().is_empty())
-                    .then(|| (Source::Text(self.text.as_bytes().to_vec()), None))
+                if input_text_changed(ui, &mut self.text, "-----BEGIN PGP SIGNED MESSAGE-----", 10) {
+                    self.input_changed();
+                }
+                (!self.text.trim().is_empty()).then_some(None)
             }
             IoMode::File => {
+                let mut clear_data = false;
                 egui::Grid::new("verify_files")
                     .num_columns(4)
                     .spacing([10.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Signature or signed file:");
                         if ui
-                            .add_enabled(self.pick_sig.is_none(), egui::Button::new("Pick file…"))
+                            .add_enabled(self.pick_sig.is_none() && !running, egui::Button::new("Pick file…"))
                             .clicked()
                         {
                             self.pick_sig =
@@ -514,7 +693,7 @@ impl VerifyTab {
 
                         ui.label("Signed data (detached only):");
                         if ui
-                            .add_enabled(self.pick_data.is_none(), egui::Button::new("Pick file…"))
+                            .add_enabled(self.pick_data.is_none() && !running, egui::Button::new("Pick file…"))
                             .clicked()
                         {
                             self.pick_data = Some(widgets::pick_open(
@@ -529,22 +708,31 @@ impl VerifyTab {
                                 RichText::new("none — signature is clearsigned/inline").color(theme::muted(dark)),
                             ),
                         };
-                        if self.data_file.is_some() && ui.small_button("✕ clear").clicked() {
+                        if self.data_file.is_some()
+                            && ui.add_enabled(!running, egui::Button::new("✕ clear").small()).clicked()
+                        {
                             self.data_file = None;
+                            clear_data = true;
                         }
                         ui.end_row();
                     });
-                self.sig_file
-                    .clone()
-                    .map(|s| (Source::File(s), self.data_file.clone()))
+                if clear_data {
+                    self.input_changed();
+                }
+                self.sig_file.clone().map(|s| Some((s, self.data_file.clone())))
             }
         };
 
         ui.add_space(6.0);
         if run_button(ui, "🔍 Verify", ready.is_some() && self.task.is_none()) {
-            if let Some((sig, data)) = ready {
+            if let Some(files) = ready {
+                let (sig, data) = match files {
+                    Some((s, d)) => (Source::File(s), d),
+                    None => (Source::Text(self.text.as_bytes().to_vec()), None),
+                };
                 let gpg = env.gpg.clone();
                 self.result = None;
+                self.task_gen = self.gen;
                 self.task = Some(Task::spawn(&env.ctx, move || {
                     ops::verify(&gpg, &sig, data.as_deref())
                 }));
@@ -567,7 +755,6 @@ impl VerifyTab {
                         theme::muted(dark),
                         "Only the text below is covered by the signature. Anything else in the input is not.",
                     );
-                    const SHOW_MAX: usize = 256 * 1024;
                     match std::str::from_utf8(data) {
                         Ok(t) if data.len() <= SHOW_MAX => {
                             widgets::readonly_text(ui, t, 8);

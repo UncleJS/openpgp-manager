@@ -200,8 +200,14 @@ pub fn verify_password(phrase: &str, hash: &str) -> Result<bool, String> {
                 ("t", "Argon2 iterations", *ARGON_T_RANGE.end()),
                 ("p", "Argon2 parallelism", *ARGON_P_RANGE.end()),
             ] {
-                if let Some(v) = parsed.params.get_decimal(key) {
-                    check_cost_cap(name, v as u64, max)?;
+                // argon2 reads these with the same decimal parser; a value
+                // present but not parseable must not skip the cap.
+                match (parsed.params.get_str(key), parsed.params.get_decimal(key)) {
+                    (None, _) => {}
+                    (Some(_), Some(v)) => check_cost_cap(name, v as u64, max)?,
+                    (Some(raw), None) => {
+                        return Err(format!("Malformed Argon2 hash: invalid {name} '{raw}'."))
+                    }
                 }
             }
             match Argon2::default().verify_password(phrase.as_bytes(), &parsed) {
@@ -214,15 +220,19 @@ pub fn verify_password(phrase: &str, hash: &str) -> Result<bool, String> {
             if phrase.len() > 72 {
                 return Err("bcrypt only uses the first 72 bytes of a phrase, so this phrase cannot be checked reliably.".into());
             }
-            if let Some(cost) = hash.get(4..6).and_then(|c| c.parse::<u64>().ok()) {
-                check_cost_cap("bcrypt cost", cost, *BCRYPT_COST_RANGE.end())?;
-            }
+            let cost = bcrypt_cost(hash)?;
+            check_cost_cap("bcrypt cost", cost, *BCRYPT_COST_RANGE.end())?;
             bcrypt::verify(phrase, hash).map_err(|e| format!("Malformed bcrypt hash: {e}"))
         }
         PwScheme::Sha512Crypt | PwScheme::Sha256Crypt => {
-            if let Some(r) = hash.get(3..).and_then(|t| t.strip_prefix("rounds=")) {
-                let digits: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
-                let v = digits.parse::<u64>().unwrap_or(u64::MAX);
+            // Read the rounds field exactly as sha-crypt does: the third
+            // '$'-separated field, if it starts with "rounds=".
+            if let Some(r) = hash.split('$').nth(2).and_then(|f| f.strip_prefix("rounds=")) {
+                if r.is_empty() || !r.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("Malformed SHA-crypt hash: invalid rounds '{r}'."));
+                }
+                // Too many digits to parse is certainly above the cap.
+                let v = r.parse::<u64>().unwrap_or(u64::MAX);
                 check_cost_cap("Rounds", v, *CRYPT_ROUNDS_RANGE.end())?;
             }
             if scheme == PwScheme::Sha512Crypt {
@@ -232,6 +242,24 @@ pub fn verify_password(phrase: &str, hash: &str) -> Result<bool, String> {
             }
         }
     }
+}
+
+/// The cost of a bcrypt hash, read the way the bcrypt crate reads it
+/// (split on '$', empty parts dropped, cost is the second part), but
+/// stricter: the cost must be exactly two ASCII digits. Anything else is
+/// an error, so the cost cap can never be skipped.
+fn bcrypt_cost(hash: &str) -> Result<u64, String> {
+    let parts: Vec<&str> = hash.split('$').filter(|s| !s.is_empty()).collect();
+    let [_, cost, _] = parts.as_slice() else {
+        return Err("Malformed bcrypt hash: expected $2b$<cost>$<salt and hash>.".into());
+    };
+    if cost.len() != 2 || !cost.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Malformed bcrypt hash: the cost must be two digits, not '{cost}'."
+        ));
+    }
+    cost.parse::<u64>()
+        .map_err(|_| format!("Malformed bcrypt hash: invalid cost '{cost}'."))
 }
 
 /// sha-crypt does not export its `CheckError` type, so tell "wrong phrase"
@@ -538,6 +566,32 @@ mod tests {
         // bcrypt silently truncates at 72 bytes: refuse instead of a false MATCH.
         let long = "a".repeat(73);
         assert!(verify_password(&long, "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW").is_err());
+        // Forms the bcrypt crate parses as cost 31 must not bypass the cap.
+        let tail = "CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW";
+        for bad in [
+            format!("$2b$031${tail}"),
+            format!("$2b$+31${tail}"),
+            format!("$2b$$31${tail}"),
+            format!("$2b$31$${tail}"),
+            format!("$2b$ 5${tail}"),
+            format!("$2b${tail}"),
+        ] {
+            assert!(verify_password("x", &bad).is_err(), "{bad}");
+        }
+        assert!(verify_password("x", "$6$rounds=+99999999$saltstring$abc").is_err());
+        assert!(verify_password("x", "$6$rounds=$saltstring$abc").is_err());
+        assert!(verify_password(
+            "x",
+            "$argon2id$v=19$m=+4194304,t=2,p=1$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG"
+        )
+        .is_err());
+        // A normal cost-12 hash still verifies.
+        let h12 = bcrypt::hash_with_salt("pw", 12, [7u8; 16])
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB);
+        assert!(h12.starts_with("$2b$12$"));
+        assert_eq!(verify_password("pw", &h12), Ok(true));
+        assert_eq!(verify_password("px", &h12), Ok(false));
         // Low legacy costs are still accepted.
         assert_eq!(
             verify_password("U*U", "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"),
