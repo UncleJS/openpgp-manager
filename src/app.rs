@@ -180,6 +180,9 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
+            // Title row: name and version left, Refresh and theme toggle right
+            // (always visible); the tabs get their own wrapping row below so the
+            // bar fits the minimum window width.
             ui.horizontal(|ui| {
                 ui.label(RichText::new("OpenPGP Manager").strong().size(17.0));
                 let version = egui::Button::new(
@@ -188,10 +191,6 @@ impl App {
                 .frame(false);
                 if ui.add(version).on_hover_text("About and what's new").clicked() {
                     self.show_about = !self.show_about;
-                }
-                ui.separator();
-                for t in Tab::ALL {
-                    ui.selectable_value(&mut self.settings.tab, t, RichText::new(t.label()).size(15.0));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (icon, tip) = if self.settings.dark {
@@ -216,6 +215,12 @@ impl App {
                     }
                 });
             });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                for t in Tab::ALL {
+                    ui.selectable_value(&mut self.settings.tab, t, RichText::new(t.label()).size(15.0));
+                }
+            });
             ui.add_space(4.0);
         });
     }
@@ -228,14 +233,24 @@ impl App {
                 ui.colored_label(theme::muted(dark), "© 2026 UncleJS — Licensed under");
                 ui.hyperlink_to("AGPL-3.0-or-later", "https://www.gnu.org/licenses/agpl-3.0.txt");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let home = self
-                        .gpg
-                        .homedir()
-                        .map(|p| p.display().to_string())
-                        .or_else(|| std::env::var("GNUPGHOME").ok().filter(|s| !s.is_empty()))
-                        .unwrap_or_else(|| "~/.gnupg".into());
+                    const HOME_SEP: &str = " · home ";
+                    let keys = self.keys.len();
                     let text = match &self.gpg_version {
-                        Ok(v) => format!("{v} · {home} · {} keys", self.keys.len()),
+                        // The version string may already name gpg's home; show it once.
+                        Ok(v) => match self.gpg.homedir() {
+                            Some(h) => {
+                                let ver = v.split(HOME_SEP).next().unwrap_or(v.as_str());
+                                format!("{ver}{HOME_SEP}{} · {keys} keys", h.display())
+                            }
+                            None if v.contains(HOME_SEP) => format!("{v} · {keys} keys"),
+                            None => {
+                                let home = std::env::var("GNUPGHOME")
+                                    .ok()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "~/.gnupg".into());
+                                format!("{v}{HOME_SEP}{home} · {keys} keys")
+                            }
+                        },
                         Err(_) => "gpg not available".into(),
                     };
                     ui.colored_label(theme::muted(dark), text);
@@ -326,6 +341,8 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.passwords.poll();
+        let tab_before = self.settings.tab;
         if self.notices.iter().any(|n| matches!(n, Notice::Info(..))) {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -347,8 +364,11 @@ impl eframe::App for App {
                 ctx: ctx.clone(),
                 now: time::now(),
             };
-            // Keyserver jobs finish (and refresh the keyring) on any tab.
+            // Keyserver and Keys jobs (imports, saves) finish on any tab.
             self.keyserver_tab.poll(&mut env);
+            self.keys_tab.poll(&mut env);
+            // A decrypt that finishes after its tab was left is discarded.
+            self.decrypt.drop_stale_results();
             match self.settings.tab {
                 // The Keys tab manages its own scroll areas (table + details).
                 Tab::Keys => self.keys_tab.show(ui, &mut env),
@@ -381,11 +401,32 @@ impl eframe::App for App {
                 }
             }
         }
-        // Keep the list short.
-        if self.notices.len() > 5 {
-            let drop = self.notices.len() - 5;
-            self.notices.drain(..drop);
+        // Keep the list short: drop the oldest info notices first, so unread
+        // errors stay visible.
+        while self.notices.len() > 5 {
+            let i = self
+                .notices
+                .iter()
+                .position(|n| matches!(n, Notice::Info(..)))
+                .unwrap_or(0);
+            self.notices.remove(i);
         }
+
+        // Leaving a tab that shows secrets wipes them.
+        if self.settings.tab != tab_before {
+            match tab_before {
+                Tab::Decrypt => self.decrypt.wipe_secrets(),
+                Tab::Passwords => self.passwords.wipe_secrets(ctx),
+                _ => {}
+            }
+        }
+    }
+
+    /// Kill gpg processes still running and remove temp/partial files:
+    /// worker threads do not unwind when the process exits.
+    /// (eframe 0.31 with its default `glow` feature has this signature.)
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::gpg::shutdown_cleanup();
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

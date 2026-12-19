@@ -67,21 +67,41 @@ fn ownertrust_label(c: char) -> &'static str {
     }
 }
 
+/// Make `s` safe as a single file name component: no path separators,
+/// control characters, `..` or leading dots. Empty if nothing usable is left.
+fn sanitize_file_stem(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let mut out = cleaned;
+    while out.contains("..") {
+        out = out.replace("..", ".");
+    }
+    out.trim().trim_start_matches('.').trim().to_string()
+}
+
 fn export_file_name(k: &Key) -> String {
     let email = k
         .primary_uid()
         .rsplit_once('<')
         .and_then(|(_, r)| r.strip_suffix('>'))
+        .map(sanitize_file_stem)
         .filter(|e| !e.is_empty());
     match email {
         Some(e) => format!("{e}.pub.asc"),
-        None => format!("{}.pub.asc", k.keyid),
+        None => {
+            let fpr = sanitize_file_stem(&k.fingerprint);
+            let id = if fpr.is_empty() { sanitize_file_stem(&k.keyid) } else { fpr };
+            format!("{}.pub.asc", if id.is_empty() { "key" } else { id.as_str() })
+        }
     }
 }
 
 impl KeysTab {
+    /// Draw the tab. Background jobs are collected by [`Self::poll`], which
+    /// the app calls every frame whichever tab is shown.
     pub fn show(&mut self, ui: &mut egui::Ui, env: &mut Env) {
-        self.poll(env);
         let dark = theme::is_dark(ui);
         let ctx = env.ctx.clone();
 
@@ -90,16 +110,17 @@ impl KeysTab {
             if ui.add(theme::primary_button(ui, "➕ Generate key…")).clicked() {
                 self.generate = Some(GenerateDialog::default());
             }
+            let importing = self.importing();
             if ui
-                .add_enabled(
-                    self.import_file.is_none() && self.import_task.is_none(),
-                    egui::Button::new("📥 Import file…"),
-                )
+                .add_enabled(!importing, egui::Button::new("📥 Import file…"))
                 .clicked()
             {
                 self.import_file = Some(widgets::open_and_read(&ctx, "Import keys from file"));
             }
-            if ui.button("📋 Import pasted key…").clicked() {
+            if ui
+                .add_enabled(!importing, egui::Button::new("📋 Import pasted key…"))
+                .clicked()
+            {
                 self.import_text = Some(String::new());
             }
             ui.separator();
@@ -119,7 +140,7 @@ impl KeysTab {
         let expired_own: Vec<&Key> = env
             .keys
             .iter()
-            .filter(|k| k.has_secret && k.state(env.now) == KeyState::Expired)
+            .filter(|k| k.primary_has_secret && k.state(env.now) == KeyState::Expired)
             .collect();
         if !expired_own.is_empty() {
             ui.add_space(4.0);
@@ -302,8 +323,8 @@ impl KeysTab {
                 "⏰ Change expiry…"
             };
             if ui
-                .add_enabled(k.has_secret, egui::Button::new(label))
-                .on_disabled_hover_text("Needs the secret key")
+                .add_enabled(k.primary_has_secret, egui::Button::new(label))
+                .on_disabled_hover_text("Needs the primary secret key (not available here, e.g. kept offline)")
                 .clicked()
             {
                 self.expiry = Some(ExpiryDialog::new(k.clone()));
@@ -390,7 +411,23 @@ impl KeysTab {
         }
     }
 
-    fn poll(&mut self, env: &mut Env) {
+    /// An import (file dialog or gpg run) is in progress.
+    fn importing(&self) -> bool {
+        self.import_file.is_some() || self.import_task.is_some()
+    }
+
+    /// Collect finished background jobs. Call once per frame, whichever tab is shown.
+    pub fn poll(&mut self, env: &mut Env) {
+        if let Some(ex) = &mut self.export {
+            if let Some(r) = take_result(&mut ex.task) {
+                ex.text = Some(r);
+            }
+            match take_result(&mut ex.save) {
+                Some(Ok(Some(p))) => ex.saved_to = Some(p),
+                Some(Err(e)) => env.error(e),
+                _ => {}
+            }
+        }
         match take_result(&mut self.import_file) {
             Some(Ok(Some((_path, data)))) => self.start_import(env, data),
             Some(Err(e)) => env.error(e),
@@ -428,6 +465,7 @@ impl KeysTab {
             }
         }
 
+        let importing = self.importing();
         if let Some(text) = &mut self.import_text {
             let mut close = false;
             let mut submit = false;
@@ -438,7 +476,10 @@ impl KeysTab {
                 widgets::input_text(ui, text, "-----BEGIN PGP PUBLIC KEY BLOCK-----", 14);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!text.trim().is_empty(), theme::primary_button(ui, "Import"))
+                        .add_enabled(
+                            !importing && !text.trim().is_empty(),
+                            theme::primary_button(ui, "Import"),
+                        )
                         .clicked()
                     {
                         submit = true;
@@ -448,7 +489,7 @@ impl KeysTab {
                     }
                 });
             });
-            if submit {
+            if submit && !importing {
                 let data = text.clone().into_bytes();
                 self.import_text = None;
                 self.start_import(env, data);
@@ -458,14 +499,7 @@ impl KeysTab {
         }
 
         if let Some(ex) = &mut self.export {
-            if let Some(r) = take_result(&mut ex.task) {
-                ex.text = Some(r);
-            }
-            match take_result(&mut ex.save) {
-                Some(Ok(Some(p))) => ex.saved_to = Some(p),
-                Some(Err(e)) => env.error(e),
-                _ => {}
-            }
+            let saving = ex.save.is_some();
             let mut close = false;
             let r = egui::Modal::new(egui::Id::new("export_key")).show(ctx, |ui| {
                 ui.set_width(640.0);
@@ -496,11 +530,22 @@ impl KeysTab {
                     }
                 }
                 ui.add_space(6.0);
-                if ui.button("Close").clicked() {
-                    close = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!saving, egui::Button::new("Close"))
+                        .on_disabled_hover_text("Waiting for the save to finish")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    if saving {
+                        ui.spinner();
+                        ui.label("Saving…");
+                    }
+                });
             });
-            if close || r.should_close() {
+            // Keep the dialog while a save runs, so its result or error is shown.
+            if (close || r.should_close()) && !saving {
                 self.export = None;
             }
         }

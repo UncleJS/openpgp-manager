@@ -16,7 +16,8 @@ for arg in "$@"; do
     case "${arg}" in -h|--help) usage; exit 0 ;; esac
 done
 
-SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "${SCRIPTS_DIR}/.."
-"${SCRIPTS_DIR}/stop.sh"
-"${SCRIPTS_DIR}/start.sh" "$@"
+# shellcheck source=scripts/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+cd "${REPO_DIR}"
+"${REPO_DIR}/scripts/stop.sh"
+"${REPO_DIR}/scripts/start.sh" "$@"

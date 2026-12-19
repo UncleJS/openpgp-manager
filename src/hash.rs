@@ -214,61 +214,148 @@ pub struct SumEntry {
     pub file_name: String,
 }
 
-/// Write entries in GNU coreutils format: `<hex>  <name>\n`.
+/// Escape a file name the way GNU coreutils does: `\` → `\\`, newline →
+/// `\n`, carriage return → `\r`. Returns `None` when nothing needed
+/// escaping (the line then gets no leading backslash).
+fn escape_name(name: &str) -> Option<String> {
+    if !name.contains(['\\', '\n', '\r']) {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len() + 4);
+    for c in name.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Undo [`escape_name`]. `None` for an invalid escape sequence (coreutils
+/// rejects such lines too).
+fn unescape_name(name: &str) -> Option<String> {
+    let mut out = String::with_capacity(name.len());
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// One GNU coreutils line: `<hex>  <name>`, with a leading `\` when the
+/// name is escaped. `None` if the name contains NUL, which no file system
+/// path can (and which the format cannot represent).
+fn format_line(digest: &str, name: &str) -> Option<String> {
+    if name.contains('\0') {
+        return None;
+    }
+    Some(match escape_name(name) {
+        Some(esc) => format!("\\{digest}  {esc}\n"),
+        None => format!("{digest}  {name}\n"),
+    })
+}
+
+/// Write entries in GNU coreutils format (`<hex>  <name>\n`, escaped like
+/// `sha256sum` for names with `\`, newline or carriage return). Entries
+/// whose name contains NUL cannot be represented and are left out; use
+/// [`try_format_sums`] to get an error instead.
 pub fn format_sums(entries: &[(String, String)]) -> String {
     entries
         .iter()
-        .map(|(digest, name)| format!("{digest}  {name}\n"))
+        .filter_map(|(digest, name)| format_line(digest, name))
+        .collect()
+}
+
+/// Like [`format_sums`], but fails if any name contains NUL.
+pub fn try_format_sums(entries: &[(String, String)]) -> Result<String, String> {
+    entries
+        .iter()
+        .map(|(digest, name)| {
+            format_line(digest, name)
+                .ok_or_else(|| format!("The file name {name:?} cannot be written to a checksum file."))
+        })
         .collect()
 }
 
 /// Parse GNU (`<hex>  <name>` / `<hex> *<name>`) and BSD
-/// (`SHA256 (<name>) = <hex>`) checksum lines. Comments and junk are skipped.
+/// (`SHA256 (<name>) = <hex>`) checksum lines, including coreutils'
+/// escaped form (line starts with `\`). A leading byte-order mark and
+/// CRLF line ends are accepted. File names are taken exactly as written
+/// (leading and trailing spaces are part of the name). Comments, PGP
+/// armor and other junk lines are skipped.
 pub fn parse_sums(text: &str) -> Vec<SumEntry> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with("-----") {
-            continue;
-        }
-        // BSD style
-        if let (Some(open), Some(eq)) = (t.find(" ("), t.rfind(") = ")) {
-            if open < eq {
-                let tag = &t[..open];
-                let name = &t[open + 2..eq];
-                let hex = t[eq + 4..].trim().to_ascii_lowercase();
-                let algo = HashAlgo::from_hex_len(hex.len()).filter(|_| is_hex(&hex));
-                if algo.is_some_and(|a| !bsd_tag_matches(tag, a)) {
-                    continue; // e.g. SHA3-256 or BLAKE2: not supported
-                }
-                if let Some(algo) = algo {
-                    out.push(SumEntry {
-                        digest: hex,
-                        algo,
-                        file_name: name.to_string(),
-                    });
-                    continue;
-                }
-            }
-        }
-        // GNU style
-        if let Some((hex, rest)) = t.split_once(' ') {
-            let hex = hex.trim_start_matches('\\').to_ascii_lowercase();
-            let name = rest.trim_start_matches(' ').trim_start_matches('*');
-            if name.is_empty() || !is_hex(&hex) {
-                continue;
-            }
-            if let Some(algo) = HashAlgo::from_hex_len(hex.len()) {
-                out.push(SumEntry {
-                    digest: hex,
-                    algo,
-                    file_name: name.to_string(),
-                });
-            }
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(e) = parse_line(line) {
+            out.push(e);
         }
     }
     out
+}
+
+fn parse_line(line: &str) -> Option<SumEntry> {
+    // coreutils skips leading blanks before the checksum (or BSD tag).
+    let t = line.trim_start_matches([' ', '\t']);
+    if t.is_empty() || t.starts_with('#') || t.starts_with("-----") {
+        return None;
+    }
+    let (escaped, t) = match t.strip_prefix('\\') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let name_of = |raw: &str| -> Option<String> {
+        let name = if escaped { unescape_name(raw)? } else { raw.to_string() };
+        (!name.is_empty() && !name.contains('\0')).then_some(name)
+    };
+
+    // BSD style: TAG (name) = hex. The tag is a single word.
+    if let (Some(open), Some(eq)) = (t.find(" ("), t.rfind(") = ")) {
+        let tag = &t[..open];
+        if open < eq && !tag.is_empty() && !tag.contains([' ', '\t']) && !is_hex(tag) {
+            let hex = t[eq + 4..].trim_end_matches([' ', '\t']).to_ascii_lowercase();
+            let algo = HashAlgo::from_hex_len(hex.len()).filter(|_| is_hex(&hex))?;
+            if !bsd_tag_matches(tag, algo) {
+                return None; // e.g. SHA3-256 or BLAKE2: not supported
+            }
+            return Some(SumEntry {
+                digest: hex,
+                algo,
+                file_name: name_of(&t[open + 2..eq])?,
+            });
+        }
+    }
+
+    // GNU style: hex, one blank, then an optional single ' ' (text) or
+    // '*' (binary) marker, then the name exactly as written.
+    let sep = t.find([' ', '\t'])?;
+    let hex = t[..sep].to_ascii_lowercase();
+    if !is_hex(&hex) {
+        return None;
+    }
+    let algo = HashAlgo::from_hex_len(hex.len())?;
+    let rest = &t[sep + 1..];
+    let raw = rest
+        .strip_prefix(' ')
+        .or_else(|| rest.strip_prefix('*'))
+        .unwrap_or(rest);
+    Some(SumEntry {
+        digest: hex,
+        algo,
+        file_name: name_of(raw)?,
+    })
 }
 
 /// Find the entry for `file` (by file name, then by path suffix). A file
@@ -424,6 +511,72 @@ mod tests {
         assert!(find_entry(&entries, Path::new("/x/c.txt")).is_none());
         let single = parse_sums(&format!("{d}  renamed.iso\n"));
         assert!(find_entry(&single, Path::new("/x/c.iso")).is_some());
+    }
+
+    #[test]
+    fn escaped_names_roundtrip() {
+        let d = hash_bytes(HashAlgo::Sha256, b"abc");
+        let names = [
+            "new\nline.txt",
+            "cr\rname",
+            "back\\slash",
+            "*star.txt",
+            "  two leading spaces",
+            "trailing spaces  ",
+            " *both",
+            "plain.txt",
+        ];
+        let entries: Vec<(String, String)> =
+            names.iter().map(|n| (d.clone(), n.to_string())).collect();
+        let text = format_sums(&entries);
+        assert_eq!(try_format_sums(&entries).unwrap(), text);
+        assert!(text.contains(&format!("\\{d}  new\\nline.txt\n")));
+        assert!(text.contains(&format!("\\{d}  back\\\\slash\n")));
+        assert!(text.contains(&format!("{d}  plain.txt\n")));
+        let parsed = parse_sums(&text);
+        let got: Vec<&str> = parsed.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(got, names);
+        // CRLF line ends survive.
+        let parsed = parse_sums(&text.replace('\n', "\r\n"));
+        let got: Vec<&str> = parsed.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(got, names);
+    }
+
+    #[test]
+    fn rejects_nul_and_bad_escapes() {
+        let d = hash_bytes(HashAlgo::Sha256, b"abc");
+        let entries = vec![(d.clone(), "a\0b".to_string()), (d.clone(), "ok".to_string())];
+        assert!(try_format_sums(&entries).is_err());
+        assert_eq!(format_sums(&entries), format!("{d}  ok\n"));
+        assert!(parse_sums(&format!("{d}  a\0b\n")).is_empty());
+        assert!(parse_sums(&format!("\\{d}  bad\\xescape\n")).is_empty());
+        assert!(parse_sums(&format!("\\{d}  trailing\\\n")).is_empty());
+    }
+
+    #[test]
+    fn parses_coreutils_escaped_and_bom() {
+        const BOM: char = '\u{FEFF}';
+        let d = hash_bytes(HashAlgo::Sha256, b"abc");
+        // As written by `sha256sum $'a\nb'` and `sha256sum --tag`.
+        let parsed = parse_sums(&format!(
+            "{BOM}\\{d}  a\\nb\n\\SHA256 (c\\\\d) = {d}\n{d} *bin\n"
+        ));
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].file_name, "a\nb");
+        assert_eq!(parsed[1].file_name, "c\\d");
+        assert_eq!(parsed[2].file_name, "bin");
+        // BOM before a plain line.
+        let parsed = parse_sums(&format!("{BOM}{d}  x.iso\n"));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_name, "x.iso");
+        // Only one separator is removed; tab separator works too.
+        let parsed = parse_sums(&format!("{d}   spaced\n{d}\t tabbed\n"));
+        assert_eq!(parsed[0].file_name, " spaced");
+        assert_eq!(parsed[1].file_name, "tabbed");
+        // A GNU name that looks like BSD syntax stays a GNU name.
+        let parsed = parse_sums(&format!("{d}  a (b) = {d}\n"));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_name, format!("a (b) = {d}"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 
-//! Parser for gpg's machine-readable status output (`--status-fd`).
+//! Parser for gpg's machine-readable status output (`--status-file`).
 
 /// One `[GNUPG:] KEYWORD arg arg...` line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +23,15 @@ impl StatusLine {
 
 const PREFIX: &str = "[GNUPG:] ";
 
-/// Split gpg stderr (with `--status-fd 2`) into status lines and human text.
+/// Parse the content of a gpg status file (`--status-file`). Lines without
+/// the `[GNUPG:] ` prefix are ignored.
+pub fn parse_status(text: &str) -> Vec<StatusLine> {
+    split_stderr(text).0
+}
+
+/// Split text into status lines and the remaining human text. Only use this
+/// on a private status channel: on plain stderr, attacker-influenced text
+/// (file names, notations) could look like status lines.
 pub fn split_stderr(stderr: &str) -> (Vec<StatusLine>, String) {
     let mut status = Vec::new();
     let mut human = String::new();
@@ -74,6 +82,8 @@ impl SigStatus {
         }
     }
 
+    /// The signature is cryptographically good. This says nothing about
+    /// whether the signing key is trusted: use [`SigInfo::verdict`] for that.
     pub fn is_good(self) -> bool {
         matches!(self, SigStatus::Good)
     }
@@ -100,7 +110,62 @@ pub struct SigInfo {
     pub trust: Option<String>,
 }
 
+/// Overall, trust-aware judgement of one signature, for colouring results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigVerdict {
+    /// Good signature from a fully or ultimately trusted (verified) key.
+    Good,
+    /// Usable with care: e.g. good signature from an unverified key,
+    /// expired signature or key, or the signer's key is missing.
+    Warning,
+    /// Bad, revoked, never-trusted or uncheckable.
+    Bad,
+}
+
+impl SigVerdict {
+    pub fn icon(self) -> &'static str {
+        match self {
+            SigVerdict::Good => "✔",
+            SigVerdict::Warning => "⚠",
+            SigVerdict::Bad => "✘",
+        }
+    }
+}
+
 impl SigInfo {
+    /// Trust-aware verdict: a good signature is only `Good` when the key's
+    /// validity is FULLY or ULTIMATE; `NEVER` makes it `Bad`; unknown,
+    /// undefined or marginal validity makes it a `Warning`.
+    pub fn verdict(&self) -> SigVerdict {
+        match self.status {
+            SigStatus::Good => match self.trust.as_deref() {
+                Some("FULLY") | Some("ULTIMATE") => SigVerdict::Good,
+                Some("NEVER") => SigVerdict::Bad,
+                _ => SigVerdict::Warning,
+            },
+            st if st.is_warning() => SigVerdict::Warning,
+            _ => SigVerdict::Bad,
+        }
+    }
+
+    /// Headline for the result card, consistent with [`SigInfo::verdict`].
+    pub fn title(&self) -> String {
+        match self.status {
+            SigStatus::Good => match self.trust.as_deref() {
+                Some("FULLY") | Some("ULTIMATE") => "Good signature".to_string(),
+                Some("NEVER") => {
+                    "Good signature, but the key is marked as NEVER to be trusted".to_string()
+                }
+                t => format!(
+                    "Good signature, but the key is not verified (trust: {})",
+                    t.map(str::to_ascii_lowercase)
+                        .unwrap_or_else(|| "unknown".to_string())
+                ),
+            },
+            st => st.label().to_string(),
+        }
+    }
+
     fn new(status: SigStatus) -> Self {
         Self {
             status,
@@ -124,7 +189,8 @@ fn parse_time(s: &str) -> Option<i64> {
 }
 
 /// Decode gpg's `%XX` escapes in status-line text (e.g. `%25`, `%0A`).
-/// Control characters are shown as spaces so a uid cannot fake extra lines.
+/// Control characters are shown as spaces so a uid cannot fake extra lines;
+/// other control and bidi characters become U+FFFD.
 pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -140,7 +206,7 @@ pub fn percent_decode(s: &str) -> String {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    super::colons::sanitize_display(&String::from_utf8_lossy(&out))
 }
 
 /// Collect all signatures reported in a verify/decrypt run.
@@ -223,6 +289,8 @@ pub struct ImportSummary {
     pub new_uids: u32,
     pub new_subkeys: u32,
     pub new_sigs: u32,
+    /// New revocation certificates (`n_revoc`).
+    pub new_revocations: u32,
     pub secret_read: u32,
     pub secret_imported: u32,
     pub not_imported: u32,
@@ -239,6 +307,7 @@ impl ImportSummary {
             new_uids: n(5),
             new_subkeys: n(6),
             new_sigs: n(7),
+            new_revocations: n(8),
             secret_read: n(9),
             secret_imported: n(10),
             not_imported: n(13),
@@ -258,6 +327,9 @@ impl ImportSummary {
                 "{} new user ID(s), {} new subkey(s), {} new signature(s)",
                 self.new_uids, self.new_subkeys, self.new_sigs
             ));
+        }
+        if self.new_revocations > 0 {
+            parts.push(format!("{} revocation(s)", self.new_revocations));
         }
         if self.secret_read > 0 {
             parts.push(format!(
@@ -306,6 +378,13 @@ pub fn hints(status: &[StatusLine]) -> Vec<String> {
                 s.rest(0)
             )),
             "DECRYPTION_FAILED" => Some("Decryption failed.".to_string()),
+            "BADMDC" => Some(
+                "The message was modified: its integrity check failed.".to_string(),
+            ),
+            "BADSIG" => Some(
+                "BAD signature: the data was changed or the signature is not genuine."
+                    .to_string(),
+            ),
             "BAD_PASSPHRASE" => Some("Wrong passphrase.".to_string()),
             "NODATA" => Some("No OpenPGP data found in the input.".to_string()),
             "KEYEXPIRED" => None,
@@ -380,7 +459,7 @@ mod tests {
         assert_eq!(sigs[0].status, SigStatus::Bad);
         assert_eq!(sigs[1].status, SigStatus::MissingKey);
         assert_eq!(sigs[1].created, Some(1_795_270_000));
-        assert!(hints(&st)[0].contains("99AABBCCDDEEFF00"));
+        assert!(hints(&st).iter().any(|h| h.contains("99AABBCCDDEEFF00")));
     }
 
     #[test]
@@ -393,6 +472,50 @@ mod tests {
         assert_eq!(s.unchanged, 1);
         assert_eq!(s.secret_imported, 1);
         assert!(s.describe().contains("1 imported"));
+    }
+
+    #[test]
+    fn import_result_counts_revocations() {
+        let st = parse_status("[GNUPG:] IMPORT_RES 1 0 0 0 0 0 0 0 2 0 0 0 0 0 0\n");
+        let s = ImportSummary::from_status(&st).unwrap();
+        assert_eq!(s.new_revocations, 2);
+        assert!(s.describe().contains("2 revocation(s)"), "{}", s.describe());
+    }
+
+    #[test]
+    fn status_file_ignores_other_lines() {
+        let st = parse_status("gpg: [GNUPG:] GOODSIG X\n[GNUPG:] NEWSIG\n");
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].keyword, "NEWSIG");
+    }
+
+    fn sig(status: SigStatus, trust: Option<&str>) -> SigInfo {
+        SigInfo {
+            trust: trust.map(str::to_string),
+            ..SigInfo::new(status)
+        }
+    }
+
+    #[test]
+    fn verdict_is_trust_aware() {
+        assert_eq!(sig(SigStatus::Good, Some("ULTIMATE")).verdict(), SigVerdict::Good);
+        assert_eq!(sig(SigStatus::Good, Some("FULLY")).verdict(), SigVerdict::Good);
+        for t in [None, Some("UNDEFINED"), Some("MARGINAL")] {
+            let s = sig(SigStatus::Good, t);
+            assert_eq!(s.verdict(), SigVerdict::Warning, "{t:?}");
+            assert!(s.title().contains("not verified"), "{}", s.title());
+        }
+        assert_eq!(sig(SigStatus::Good, Some("NEVER")).verdict(), SigVerdict::Bad);
+        assert_eq!(sig(SigStatus::Bad, Some("ULTIMATE")).verdict(), SigVerdict::Bad);
+        assert_eq!(sig(SigStatus::RevokedKey, None).verdict(), SigVerdict::Bad);
+        assert_eq!(sig(SigStatus::ExpiredKey, None).verdict(), SigVerdict::Warning);
+        assert_eq!(sig(SigStatus::Good, Some("ULTIMATE")).title(), "Good signature");
+    }
+
+    #[test]
+    fn percent_decode_strips_bidi() {
+        assert_eq!(percent_decode("a%E2%80%AEb"), "a\u{FFFD}b");
+        assert_eq!(percent_decode("a\u{2066}b"), "a\u{FFFD}b");
     }
 
     #[test]

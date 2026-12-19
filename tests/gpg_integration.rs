@@ -9,7 +9,7 @@ use std::process::Command;
 
 use openpgp_manager::gpg::colons::KeyState;
 use openpgp_manager::gpg::ops::{self, EncryptOptions, KeyAlgo, SignMode, Sink, Source};
-use openpgp_manager::gpg::{Gpg, SigStatus};
+use openpgp_manager::gpg::{Gpg, SigStatus, SigVerdict};
 use openpgp_manager::time::{self, Expiry};
 use tempfile::TempDir;
 
@@ -132,6 +132,12 @@ fn full_workflow() {
     assert_eq!(sigs.len(), 1);
     assert_eq!(sigs[0].status, SigStatus::Good);
     assert_eq!(sigs[0].fingerprint, fpr);
+    // Bob imported Alice's key but never certified it: good, not verified.
+    assert_eq!(sigs[0].verdict(), SigVerdict::Warning, "{:?}", sigs[0].trust);
+    assert!(sigs[0].title().contains("not verified"), "{}", sigs[0].title());
+    // In Alice's own home the key is ultimately trusted: plain good.
+    let own = ops::verify(&g, &Source::Text(cs_text.clone().into_bytes()), None).unwrap();
+    assert_eq!(own.signatures[0].verdict(), SigVerdict::Good);
 
     let tampered = cs_text.replace("hello", "jello");
     let sigs = ops::verify(&gb, &Source::Text(tampered.into_bytes()), None).unwrap().signatures;
@@ -166,8 +172,11 @@ fn full_workflow() {
     let sigs = ops::verify(&g, &Source::File(sig.clone()), Some(&data)).unwrap().signatures;
     assert_eq!(sigs[0].status, SigStatus::Good);
     std::fs::write(&data, b"file contents changed").unwrap();
-    let sigs = ops::verify(&g, &Source::File(sig), Some(&data)).unwrap().signatures;
+    let sigs = ops::verify(&g, &Source::File(sig.clone()), Some(&data)).unwrap().signatures;
     assert_eq!(sigs[0].status, SigStatus::Bad);
+    // A detached signature without its data file is an error, not a guess.
+    let err = ops::verify(&g, &Source::File(sig), None).unwrap_err();
+    assert!(err.contains("detached"), "{err}");
 
     // File encrypt/decrypt round trip
     let src = alice.path().join("plain.txt");
@@ -181,14 +190,138 @@ fn full_workflow() {
         sign_with: None,
     };
     ops::encrypt(&g, &Source::File(src), &Sink::File(enc_path.clone()), &opts_file).unwrap();
-    ops::decrypt(&g, &Source::File(enc_path), &Sink::File(out_path.clone())).unwrap();
+    let r = ops::decrypt(&g, &Source::File(enc_path), &Sink::File(out_path.clone())).unwrap();
+    assert!(r.was_encrypted);
     assert_eq!(std::fs::read(out_path).unwrap(), plain);
+    assert_no_part_files(alice.path());
+
+    // "Decrypting" a signed-only message works but is flagged.
+    let inline = ops::sign(&g, &Source::Text(plain.clone()), &Sink::Memory, &fpr, SignMode::Inline, true)
+        .unwrap()
+        .data
+        .unwrap();
+    let r = ops::decrypt(&g, &Source::Text(inline), &Sink::Memory).unwrap();
+    assert!(!r.was_encrypted);
+    assert_eq!(r.data.unwrap(), plain);
 
     // Delete
     ops::delete(&gb, &fpr, false).unwrap();
     assert!(ops::list_keys(&gb).unwrap().is_empty());
     ops::delete(&g, &fpr, true).unwrap();
     assert!(ops::list_keys(&g).unwrap().is_empty());
+}
+
+/// No `.part` temp files may be left behind in `dir`.
+fn assert_no_part_files(dir: &Path) {
+    let parts: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".part"))
+        .collect();
+    assert!(parts.is_empty(), "left-over temp files: {parts:?}");
+}
+
+#[test]
+fn tampered_message_is_refused() {
+    if !have_gpg() {
+        return;
+    }
+    let home = Home::new();
+    let g = home.gpg();
+    let uid = ops::build_uid("Tamper Test", "tamper@example.org", "").unwrap();
+    let fpr = ops::generate(&g, &uid, KeyAlgo::Ed25519, Expiry::Seconds(86400)).unwrap();
+
+    let plain = b"pay 10 EUR to alice\n".repeat(50);
+    let opts = EncryptOptions {
+        recipients: vec![fpr.clone()],
+        armor: false,
+        trust_always: false,
+        sign_with: Some(fpr.clone()),
+    };
+    let work = tempfile::tempdir().unwrap();
+    let src = work.path().join("plain.txt");
+    let enc = work.path().join("msg.gpg");
+    std::fs::write(&src, &plain).unwrap();
+    ops::encrypt(&g, &Source::File(src), &Sink::File(enc.clone()), &opts).unwrap();
+
+    // Untouched: decrypts, signature good.
+    let ok = ops::decrypt(&g, &Source::File(enc.clone()), &Sink::Memory).unwrap();
+    assert!(ok.was_encrypted);
+    assert_eq!(ok.data.unwrap(), plain);
+
+    // Flip one byte near the end (integrity tag / MDC area).
+    let mut bytes = std::fs::read(&enc).unwrap();
+    let i = bytes.len() - 5;
+    bytes[i] ^= 0x01;
+    let bad = work.path().join("bad.gpg");
+    std::fs::write(&bad, &bytes).unwrap();
+
+    // Into memory: error, no data.
+    assert!(ops::decrypt(&g, &Source::File(bad.clone()), &Sink::Memory).is_err());
+
+    // Into a new file: error, nothing written.
+    let out = work.path().join("out.txt");
+    assert!(ops::decrypt(&g, &Source::File(bad.clone()), &Sink::File(out.clone())).is_err());
+    assert!(!out.exists(), "partial plaintext was written");
+    assert_no_part_files(work.path());
+
+    // Into an existing file: error, the original content survives.
+    let existing = work.path().join("existing.txt");
+    std::fs::write(&existing, b"ORIGINAL").unwrap();
+    assert!(ops::decrypt(&g, &Source::File(bad), &Sink::File(existing.clone())).is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"ORIGINAL");
+    assert_no_part_files(work.path());
+}
+
+#[test]
+fn offline_primary_key_with_secret_subkeys() {
+    if !have_gpg() {
+        return;
+    }
+    let master = Home::new();
+    let g = master.gpg();
+    let uid = ops::build_uid("Offline Test", "offline@example.org", "").unwrap();
+    let fpr = ops::generate(&g, &uid, KeyAlgo::Ed25519, Expiry::Seconds(365 * 86400)).unwrap();
+    // Add a signing subkey, then export only the secret subkeys.
+    g.run(["--quick-add-key", fpr.as_str(), "ed25519", "sign", "1y"], None)
+        .unwrap()
+        .ok_or("add signing subkey")
+        .unwrap();
+    let export = g
+        .run(["--armor", "--export-secret-subkeys", "--", fpr.as_str()], None)
+        .unwrap()
+        .ok_or("export secret subkeys")
+        .unwrap();
+    assert!(!export.stdout.is_empty());
+
+    let laptop = Home::new();
+    let gl = laptop.gpg();
+    ops::import(&gl, &export.stdout).unwrap();
+    let keys = ops::list_keys(&gl).unwrap();
+    assert_eq!(keys.len(), 1);
+    let k = &keys[0];
+    assert_eq!(k.fingerprint, fpr);
+    assert!(k.has_secret, "secret subkeys count as a secret key");
+    assert!(!k.primary_has_secret, "primary is a stub (sec#)");
+    assert!(k.subkeys.iter().any(|s| s.has_secret));
+    assert!(k.can_sign(), "a secret signing subkey is present");
+
+    // Signing really works with the subkey.
+    let signed = ops::sign(
+        &gl,
+        &Source::Text(b"from the laptop\n".to_vec()),
+        &Sink::Memory,
+        &fpr,
+        SignMode::Clearsign,
+        true,
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&signed.data.unwrap()).contains("BEGIN PGP SIGNATURE"));
+
+    // Delete uses the secret mode, which removes the key completely.
+    ops::delete(&gl, &fpr, k.has_secret).unwrap();
+    assert!(ops::list_keys(&gl).unwrap().is_empty());
 }
 
 #[test]

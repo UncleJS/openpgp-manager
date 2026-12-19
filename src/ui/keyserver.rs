@@ -141,10 +141,32 @@ fn sorted_keys(keys: &[Key]) -> Vec<&Key> {
     v
 }
 
-fn in_keyring(keys: &[Key], id: &str) -> bool {
-    let id = id.to_ascii_uppercase();
-    !id.is_empty() && keys.iter().any(|k| k.fingerprint.to_ascii_uppercase().ends_with(&id))
+/// How a search hit's ID matches the local keyring.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyringMatch {
+    No,
+    /// The full fingerprint is in the keyring.
+    Fingerprint,
+    /// Only a (64-bit) key ID matches, which is not unique.
+    KeyId,
 }
+
+fn in_keyring(keys: &[Key], id: &str) -> KeyringMatch {
+    let id = id.to_ascii_uppercase();
+    if id.is_empty() {
+        return KeyringMatch::No;
+    }
+    if keys.iter().any(|k| k.fingerprint.eq_ignore_ascii_case(&id)) {
+        KeyringMatch::Fingerprint
+    } else if keys.iter().any(|k| k.fingerprint.to_ascii_uppercase().ends_with(&id)) {
+        KeyringMatch::KeyId
+    } else {
+        KeyringMatch::No
+    }
+}
+
+const LONG_ID_WARNING: &str = "⚠ A 64-bit key ID is not unique: anyone can make a key with the same ID. \
+     Prefer the full fingerprint, and check the fingerprint of what you imported.";
 
 fn busy_line(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
@@ -258,6 +280,15 @@ impl KeyserverTab {
                 // A search error is stale once the query or server changed.
                 let stale = mode == Mode::Search && !imports && gen != self.gen;
                 if !stale {
+                    // Also tell the user app-wide: the section may not be on screen.
+                    let action = match mode {
+                        Mode::Search if imports => "import",
+                        Mode::Search => "search",
+                        Mode::Fetch => "fetch",
+                        Mode::Send => "send",
+                        Mode::Refresh => "refresh",
+                    };
+                    env.error(format!("Keyserver {action} failed: {e}"));
                     *self.err_slot(mode) = Some(e);
                 }
             }
@@ -330,7 +361,6 @@ impl KeyserverTab {
             );
         });
         ui.add_space(4.0);
-        let mode_before = self.mode;
         ui.horizontal(|ui| {
             for (m, label) in [
                 (Mode::Search, "🔍 Search"),
@@ -341,9 +371,6 @@ impl KeyserverTab {
                 ui.selectable_value(&mut self.mode, m, RichText::new(label).strong());
             }
         });
-        if self.mode != mode_before {
-            self.vks = None;
-        }
         ui.separator();
         if self.busy() {
             busy_line(ui);
@@ -474,8 +501,18 @@ impl KeyserverTab {
                                 } else {
                                     ui.colored_label(theme::muted(dark), "valid");
                                 }
-                                if in_keyring(keys, &hit.id) {
-                                    ui.colored_label(theme::good(dark), "· in keyring");
+                                match in_keyring(keys, &hit.id) {
+                                    KeyringMatch::Fingerprint => {
+                                        ui.colored_label(theme::good(dark), "· in keyring");
+                                    }
+                                    KeyringMatch::KeyId => {
+                                        ui.colored_label(theme::warn(dark), "· key ID matches")
+                                            .on_hover_text(
+                                                "A key in your keyring has this 64-bit key ID. Key IDs \
+                                                 are not unique, so it may be a different key.",
+                                            );
+                                    }
+                                    KeyringMatch::No => {}
                                 }
                             });
                         });
@@ -483,21 +520,35 @@ impl KeyserverTab {
                 });
         });
 
-        let ids: Vec<String> = self
+        let selected: Vec<&SearchHit> = self
             .hits
             .iter()
             .zip(&self.picked)
             .filter(|(_, p)| **p)
-            .map(|(h, _)| h.id.clone())
+            .map(|(h, _)| h)
             .collect();
+        let long_ids = selected.iter().filter(|h| !h.is_fingerprint()).count();
+        let ids: Vec<String> = selected.iter().map(|h| h.id.clone()).collect();
         ui.add_space(4.0);
-        if ui
-            .add_enabled(
-                !busy && !ids.is_empty(),
-                theme::primary_button(ui, &format!("📥 Import selected ({})", ids.len())),
-            )
-            .clicked()
-        {
+        let mut import = false;
+        ui.horizontal_wrapped(|ui| {
+            import = ui
+                .add_enabled(
+                    !busy && !ids.is_empty(),
+                    theme::primary_button(ui, &format!("📥 Import selected ({})", ids.len())),
+                )
+                .clicked();
+            if long_ids > 0 {
+                ui.colored_label(
+                    theme::warn(dark),
+                    format!(
+                        "{long_ids} selected result(s) only have a 64-bit key ID, which is not unique."
+                    ),
+                )
+                .on_hover_text(LONG_ID_WARNING);
+            }
+        });
+        if import {
             let gpg = env.gpg.clone();
             let server = self.server.clone();
             self.start_import(env, Mode::Search, "Imported from keyserver", move || {
@@ -533,6 +584,9 @@ impl KeyserverTab {
                 theme::bad(dark),
                 "Enter a 16-, 40- or 64-digit hex fingerprint or key ID.",
             );
+        }
+        if parsed.as_ref().is_some_and(|id| id.len() == 16) {
+            ui.colored_label(theme::warn(dark), LONG_ID_WARNING);
         }
         if let (true, false, Some(id)) = (go, busy, parsed) {
             let gpg = env.gpg.clone();
@@ -694,6 +748,12 @@ impl KeyserverTab {
                     theme::muted(dark),
                     "keys.openpgp.org publishes the key without user IDs; each email address is \
                      published only after you confirm it through a verification email.",
+                );
+                ui.colored_label(
+                    theme::muted(dark),
+                    "This upload goes directly to keys.openpgp.org over HTTPS. It does not use \
+                     GnuPG's dirmngr, so dirmngr proxy and Tor settings do not apply to it \
+                     (only proxy environment variables such as HTTPS_PROXY).",
                 );
             }
             ui.add_space(8.0);

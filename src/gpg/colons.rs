@@ -22,6 +22,8 @@ pub struct SubKey {
     pub created: i64,
     pub expires: Option<i64>,
     pub caps: String,
+    /// The secret part of this subkey is available (on disk or a card).
+    pub has_secret: bool,
 }
 
 /// A primary key with its user IDs and subkeys.
@@ -40,7 +42,11 @@ pub struct Key {
     pub caps: String,
     pub uids: Vec<Uid>,
     pub subkeys: Vec<SubKey>,
+    /// Some secret part (primary or any subkey) is available. Keys with an
+    /// offline primary key (`sec#`) but secret subkeys count as secret.
     pub has_secret: bool,
+    /// The secret part of the primary key itself is available (not `sec#`).
+    pub primary_has_secret: bool,
 }
 
 /// Overall state used for colouring and sorting.
@@ -104,7 +110,17 @@ fn state_of(validity: char, expires: Option<i64>, now: i64) -> KeyState {
     }
 }
 
+/// Validity letters that make a key part unusable.
+fn unusable_validity(v: char) -> bool {
+    matches!(v, 'r' | 'e' | 'i' | 'd' | 'n')
+}
+
 impl SubKey {
+    /// Not revoked, expired, invalid or disabled.
+    pub fn is_usable(&self) -> bool {
+        !unusable_validity(self.validity)
+    }
+
     pub fn algo_name(&self) -> String {
         algo_name(self.algo, self.bits, &self.curve)
     }
@@ -139,8 +155,20 @@ impl Key {
         self.caps.contains('E')
     }
 
+    /// True if a usable signing-capable key part (primary or subkey) has
+    /// its secret available.
     pub fn can_sign(&self) -> bool {
-        self.caps.contains('S') && self.has_secret
+        if !self.caps.contains('S') || !self.has_secret {
+            return false;
+        }
+        let primary = self.primary_has_secret
+            && self.caps.contains('s')
+            && !unusable_validity(self.validity);
+        primary
+            || self
+                .subkeys
+                .iter()
+                .any(|s| s.has_secret && s.caps.contains('s') && s.is_usable())
     }
 
     pub fn is_usable(&self, now: i64) -> bool {
@@ -199,8 +227,30 @@ pub fn usage_label(caps: &str) -> String {
     v.join(", ")
 }
 
-/// Decode gpg's `\xHH` escapes in colon fields.
-fn unescape(s: &str) -> String {
+/// True for characters that must not reach the screen as-is: C0/C1
+/// controls, DEL, and Unicode bidi formatting characters (which can make
+/// text display in a misleading order).
+fn is_unsafe_display_char(c: char) -> bool {
+    matches!(c,
+        '\u{0000}'..='\u{001F}'
+        | '\u{007F}'..='\u{009F}'
+        | '\u{061C}'
+        | '\u{200E}' | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}')
+}
+
+/// Replace control characters, DEL and bidi formatting characters with
+/// U+FFFD, so untrusted text (user IDs, keyserver data, gpg messages) can
+/// neither fake extra lines nor reorder what is displayed.
+pub fn sanitize_display(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_unsafe_display_char(c) { '\u{FFFD}' } else { c })
+        .collect()
+}
+
+/// Decode gpg's `\xHH` escapes in colon fields, then sanitize for display.
+pub fn unescape(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -215,7 +265,7 @@ fn unescape(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    sanitize_display(&String::from_utf8_lossy(&out))
 }
 
 fn field<'a>(f: &[&'a str], i: usize) -> &'a str {
@@ -241,8 +291,15 @@ enum Last {
     Sub,
 }
 
+/// Whether a secret-listing record's token field (15) says the secret is
+/// present: `#` marks a stub (offline / not available), `>` a smartcard.
+fn secret_present(record: &str, f: &[&str]) -> bool {
+    matches!(record, "sec" | "ssb") && !field(f, 14).starts_with('#')
+}
+
 /// Parse a listing of public (`pub`/`sub`) or secret (`sec`/`ssb`) keys.
-/// For secret listings `has_secret` is set unless the key is a stub (`#`).
+/// For secret listings the primary and every subkey record whether their
+/// secret is present (not a `#` stub); `has_secret` is true if any is.
 pub fn parse(listing: &str) -> Vec<Key> {
     let mut keys: Vec<Key> = Vec::new();
     let mut last = Last::None;
@@ -264,12 +321,15 @@ pub fn parse(listing: &str) -> Vec<Key> {
                     caps: field(&f, 11).to_string(),
                     uids: Vec::new(),
                     subkeys: Vec::new(),
-                    has_secret: t == "sec" && !field(&f, 14).starts_with('#'),
+                    has_secret: secret_present(t, &f),
+                    primary_has_secret: secret_present(t, &f),
                 });
                 last = Last::Primary;
             }
-            "sub" | "ssb" => {
+            t @ ("sub" | "ssb") => {
                 if let Some(k) = keys.last_mut() {
+                    let secret = secret_present(t, &f);
+                    k.has_secret |= secret;
                     k.subkeys.push(SubKey {
                         fingerprint: String::new(),
                         keyid: field(&f, 4).to_string(),
@@ -280,6 +340,7 @@ pub fn parse(listing: &str) -> Vec<Key> {
                         created: epoch(field(&f, 5)).unwrap_or(0),
                         expires: epoch(field(&f, 6)),
                         caps: field(&f, 11).to_string(),
+                        has_secret: secret,
                     });
                     last = Last::Sub;
                 }
@@ -316,12 +377,27 @@ pub fn parse(listing: &str) -> Vec<Key> {
     keys
 }
 
-/// Merge a public listing with a secret listing (sets `has_secret`).
+/// Merge a public listing with a secret listing: sets the per-part secret
+/// flags and `has_secret` (true if the primary or any subkey has a secret).
 pub fn merge_secret(mut public: Vec<Key>, secret: &[Key]) -> Vec<Key> {
     for k in &mut public {
-        k.has_secret = secret
+        let sk = secret
             .iter()
-            .any(|s| s.fingerprint == k.fingerprint && s.has_secret);
+            .find(|s| !s.fingerprint.is_empty() && s.fingerprint == k.fingerprint);
+        k.primary_has_secret = sk.is_some_and(|s| s.primary_has_secret);
+        for sub in &mut k.subkeys {
+            sub.has_secret = sk.is_some_and(|s| {
+                s.subkeys.iter().any(|ss| {
+                    let same = if !sub.fingerprint.is_empty() && !ss.fingerprint.is_empty() {
+                        ss.fingerprint == sub.fingerprint
+                    } else {
+                        !ss.keyid.is_empty() && ss.keyid == sub.keyid
+                    };
+                    same && ss.has_secret
+                })
+            });
+        }
+        k.has_secret = k.primary_has_secret || k.subkeys.iter().any(|s| s.has_secret);
     }
     public
 }
@@ -396,6 +472,57 @@ uid:e::::1600000000::H3::Bob <bob@example.org>::::::::::0:
              fpr:::::::::AAAA:\n",
         );
         assert!(!secret[0].has_secret);
+    }
+
+    #[test]
+    fn offline_primary_with_secret_subkeys() {
+        let public = parse(
+            "pub:u:255:22:1122334455667788:1795270000:::u:::scaESCA:::::ed25519:::0:\n\
+             fpr:::::::::AAAA1122334455667788:\n\
+             uid:u::::1795270000::H::Alice <a@example.org>::::::::::0:\n\
+             sub:u:255:18:9988776655443322:1795270000::::::e:::::cv25519::\n\
+             fpr:::::::::BBBB9988776655443322:\n\
+             sub:u:255:22:5544332211009988:1795270000::::::s:::::ed25519::\n\
+             fpr:::::::::CCCC5544332211009988:\n",
+        );
+        let secret = parse(
+            "sec:u:255:22:1122334455667788:1795270000:::u:::scaESCA:::#::ed25519:::0:\n\
+             fpr:::::::::AAAA1122334455667788:\n\
+             ssb:u:255:18:9988776655443322:1795270000::::::e:::+::cv25519::\n\
+             fpr:::::::::BBBB9988776655443322:\n\
+             ssb:u:255:22:5544332211009988:1795270000::::::s:::+::ed25519::\n\
+             fpr:::::::::CCCC5544332211009988:\n",
+        );
+        assert!(secret[0].has_secret);
+        assert!(!secret[0].primary_has_secret);
+        let k = merge_secret(public, &secret).remove(0);
+        assert!(k.has_secret);
+        assert!(!k.primary_has_secret);
+        assert!(k.subkeys.iter().all(|s| s.has_secret));
+        assert!(k.can_sign());
+
+        // Only an encryption subkey is secret: has a secret, cannot sign.
+        let public = parse(LISTING);
+        let secret = parse(
+            "sec:u:255:22:1122334455667788:1795270000:::u:::scESC:::#::ed25519:::0:\n\
+             fpr:::::::::AAAABBBBCCCCDDDDEEEEFFFF1122334455667788:\n\
+             ssb:u:255:18:99887766554433221:1700000000::::::e:::+::cv25519::\n\
+             fpr:::::::::SUBFPR0000000000000000000099887766554433221:\n",
+        );
+        let k = merge_secret(public, &secret).remove(0);
+        assert!(k.has_secret);
+        assert!(!k.can_sign());
+    }
+
+    #[test]
+    fn sanitizes_controls_and_bidi() {
+        assert_eq!(unescape("a\\x0ab\\x1bc"), "a\u{FFFD}b\u{FFFD}c");
+        assert_eq!(unescape("x\\xe2\\x80\\xaey"), "x\u{FFFD}y");
+        assert_eq!(
+            sanitize_display("a\u{202A}b\u{2066}c\u{2069}d\u{200E}e\u{200F}f\u{7F}g\tz"),
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}g\u{FFFD}z"
+        );
+        assert_eq!(sanitize_display("Jürgen <j@example.org>"), "Jürgen <j@example.org>");
     }
 
     #[test]

@@ -5,12 +5,15 @@
 //! the keys.openpgp.org VKS API (upload + email verification), which plain
 //! `gpg --send-keys` cannot drive.
 
+use std::io::Read;
 use std::time::Duration;
 
 use serde::Deserialize;
 
 pub const DEFAULT_SERVER: &str = "hkps://keys.openpgp.org";
 const VKS_BASE: &str = "https://keys.openpgp.org";
+/// Upper bound for any response body we read from the server.
+const MAX_BODY: u64 = 1 << 20;
 
 /// One key found by a keyserver search.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +67,23 @@ fn percent_decode(s: &str) -> String {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    sanitize_untrusted(&String::from_utf8_lossy(&out))
+}
+
+/// Replace C0 control characters, DEL and bidirectional formatting characters
+/// with U+FFFD, so server-supplied text cannot spoof or break the UI.
+fn sanitize_untrusted(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{0}'..='\u{1F}'
+            | '\u{7F}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => '\u{FFFD}',
+            c => c,
+        })
+        .collect()
 }
 
 fn parse_time(s: &str) -> Option<i64> {
@@ -162,6 +181,7 @@ struct VksError {
 
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .try_proxy_from_env(true)
         .timeout(Duration::from_secs(30))
         .user_agent(concat!("openpgp-manager/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -169,11 +189,11 @@ fn agent() -> ureq::Agent {
 
 fn vks_post(path: &str, body: serde_json::Value) -> Result<VksStatus, String> {
     match agent().post(&format!("{VKS_BASE}{path}")).send_json(body) {
-        Ok(r) => r
-            .into_json::<VksStatus>()
+        Ok(r) => serde_json::from_reader::<_, VksStatus>(r.into_reader().take(MAX_BODY))
             .map_err(|e| format!("Unexpected reply from keys.openpgp.org: {e}")),
         Err(ureq::Error::Status(code, r)) => {
-            let text = r.into_string().unwrap_or_default();
+            let mut text = String::new();
+            let _ = r.into_reader().take(MAX_BODY).read_to_string(&mut text);
             let msg = serde_json::from_str::<VksError>(&text)
                 .map(|e| e.error)
                 .unwrap_or(text);
@@ -241,6 +261,17 @@ uid:Old Bob %3Cbob@example.org%3E:::\n";
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
         assert_eq!(percent_decode("J%C3%BCrgen"), "Jürgen");
+    }
+
+    #[test]
+    fn sanitizes_control_and_bidi_chars() {
+        assert_eq!(percent_decode("a%00b%1Bc%7Fd"), "a\u{FFFD}b\u{FFFD}c\u{FFFD}d");
+        assert_eq!(percent_decode("x%E2%80%AEy"), "x\u{FFFD}y"); // U+202E
+        assert_eq!(percent_decode("x%E2%81%A6y%E2%81%A9"), "x\u{FFFD}y\u{FFFD}");
+        assert_eq!(sanitize_untrusted("\u{200E}\u{200F}\u{202A}\u{2069}"), "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(sanitize_untrusted("Jürgen <j@x.org>"), "Jürgen <j@x.org>");
+        let hits = parse_search("pub:AABBCCDD11223344:1:2048:1::\nuid:Eve%E2%80%AE%0A:::\n");
+        assert_eq!(hits[0].uids, ["Eve\u{FFFD}\u{FFFD}"]);
     }
 
     #[test]

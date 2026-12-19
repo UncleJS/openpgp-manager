@@ -6,7 +6,7 @@
 //! derive a site password from a master phrase.
 //!
 //! Nothing here is persisted. Secret fields are zeroized when they are
-//! cleared, when the user leaves a mode and when the tab is dropped.
+//! cleared, when the user leaves a mode or the tab, and when the tab is dropped.
 
 use eframe::egui::{self, RichText};
 use zeroize::Zeroize;
@@ -59,6 +59,13 @@ impl<T: Send + 'static> Job<T> {
             gen,
             task: Task::spawn(ctx, f),
         }
+    }
+}
+
+impl<T> Job<T> {
+    /// Whether this job was started for an older input (its result will be discarded).
+    fn is_stale(&self, gen: u64) -> bool {
+        self.gen != gen
     }
 }
 
@@ -196,8 +203,9 @@ impl Drop for PasswordsTab {
 }
 
 impl PasswordsTab {
+    /// Draw the tab. Jobs are collected by [`Self::poll`], which the app
+    /// calls every frame (so stale results are wiped even off-tab).
     pub fn show(&mut self, ui: &mut egui::Ui, env: &mut Env) {
-        self.poll();
         let prev = self.mode;
         let mut clear = false;
         ui.horizontal(|ui| {
@@ -238,7 +246,16 @@ impl PasswordsTab {
         self.gen = self.gen.wrapping_add(1);
     }
 
-    fn poll(&mut self) {
+    /// Wipe every phrase and result, e.g. when the user leaves the tab.
+    pub fn wipe_secrets(&mut self, ctx: &egui::Context) {
+        self.clear_all();
+        for m in [Mode::Hash, Mode::Verify, Mode::TextSha, Mode::Derive] {
+            Self::forget_undo(ctx, m);
+        }
+    }
+
+    /// Collect finished jobs; results for older inputs are wiped and dropped.
+    pub fn poll(&mut self) {
         let gen = self.gen;
         if let Some((g, r)) = take_job(&mut self.h_job) {
             match r {
@@ -267,7 +284,12 @@ impl PasswordsTab {
         if let Some(Some(r)) = self.check_job.as_ref().map(|t| t.poll()) {
             self.check_job = None;
             // The code belongs to `check_for`; it is only shown while that equals the master.
-            self.check_code = r.and_then(|x| x).ok();
+            match r.and_then(|x| x) {
+                // Wiped while the job ran: discard the code.
+                Ok(mut c) if self.check_for.is_empty() => c.zeroize(),
+                Ok(c) => self.check_code = Some(c),
+                Err(_) => self.check_code = None,
+            }
         }
     }
 
@@ -284,13 +306,13 @@ impl PasswordsTab {
         }
     }
 
-    /// Wipe the secret fields and results of one mode and drop its running
-    /// jobs (their threads finish in the background; results are discarded).
+    /// Wipe the secret fields and results of one mode. Running jobs are kept
+    /// until their thread finishes (so a new one cannot pile up behind them),
+    /// but the generation bump makes [`Self::poll`] wipe and discard their results.
     fn wipe_mode(&mut self, mode: Mode) {
         self.bump();
         match mode {
             Mode::Hash => {
-                self.h_job = None;
                 wipe(&mut self.h_phrase);
                 wipe(&mut self.h_repeat);
                 wipe_opt(&mut self.h_result);
@@ -298,7 +320,6 @@ impl PasswordsTab {
                 self.h_show = false;
             }
             Mode::Verify => {
-                self.v_job = None;
                 wipe(&mut self.v_phrase);
                 wipe(&mut self.v_hash);
                 self.v_verdict = None;
@@ -313,8 +334,6 @@ impl PasswordsTab {
                 self.t_digest = None;
             }
             Mode::Derive => {
-                self.d_job = None;
-                self.check_job = None;
                 wipe(&mut self.d_master);
                 wipe(&mut self.check_for);
                 wipe_opt(&mut self.check_code);
@@ -430,8 +449,8 @@ impl PasswordsTab {
         });
 
         if changed {
+            // A running job is left to finish; its stale result is wiped in poll.
             self.bump();
-            self.h_job = None;
             wipe_opt(&mut self.h_result);
             self.h_error = None;
         }
@@ -454,8 +473,10 @@ impl PasswordsTab {
         }
         ui.add_space(8.0);
 
-        if self.h_job.is_some() {
-            spinner_row(ui, &format!("Hashing with {}…", self.scheme.name()));
+        match &self.h_job {
+            Some(j) if j.is_stale(self.gen) => spinner_row(ui, "Finishing the previous hash…"),
+            Some(_) => spinner_row(ui, &format!("Hashing with {}…", self.scheme.name())),
+            None => {}
         }
         if let Some(e) = &self.h_error {
             widgets::error_box(ui, e);
@@ -534,7 +555,6 @@ impl PasswordsTab {
 
         if changed {
             self.bump();
-            self.v_job = None;
             self.v_verdict = None;
             self.v_error = None;
         }
@@ -557,8 +577,10 @@ impl PasswordsTab {
         }
         ui.add_space(8.0);
 
-        if self.v_job.is_some() {
-            spinner_row(ui, "Verifying…");
+        match &self.v_job {
+            Some(j) if j.is_stale(self.gen) => spinner_row(ui, "Finishing the previous check…"),
+            Some(_) => spinner_row(ui, "Verifying…"),
+            None => {}
         }
         if let Some(e) = &self.v_error {
             widgets::error_box(ui, e);
@@ -753,7 +775,6 @@ impl PasswordsTab {
 
         if changed {
             self.bump();
-            self.d_job = None;
             wipe_opt(&mut self.d_result);
             self.d_error = None;
         }
@@ -782,8 +803,10 @@ impl PasswordsTab {
         }
         ui.add_space(8.0);
 
-        if self.d_job.is_some() {
-            spinner_row(ui, "Deriving…");
+        match &self.d_job {
+            Some(j) if j.is_stale(self.gen) => spinner_row(ui, "Finishing the previous derivation…"),
+            Some(_) => spinner_row(ui, "Deriving…"),
+            None => {}
         }
         if let Some(e) = &self.d_error {
             widgets::error_box(ui, e);

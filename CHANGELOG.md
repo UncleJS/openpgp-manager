@@ -18,6 +18,46 @@ How to maintain: add every user-visible change under `[Unreleased]` in the match
 
 ## [Unreleased]
 
+### Security
+
+- Decrypt refuses a message whose integrity check fails (`DECRYPTION_FAILED` / `BADMDC`), even when it also carries a signature. Before, the tampered plaintext could be shown.
+- Signature results are trust-aware: a good signature shows green only when the key is fully or ultimately trusted. Otherwise it shows a warning, or red for a never-trusted key.
+- gpg status is read from a private `--status-file` instead of stderr, so log text can no longer be mistaken for status lines.
+- File output is written to a temporary `.part` file and renamed when done. A failed operation no longer truncates an existing file or leaves partial plaintext behind.
+- Decrypt refuses output that gpg could not write completely (e.g. a full disk), even when a signature problem also made gpg fail.
+- Decrypted output files are created with mode 0600. Encrypted and signed output keeps the mode of the file it replaces, or gets 0644 (minus the umask) when new.
+- A decrypt still running when you leave the Decrypt tab is discarded when it finishes, and data handed to Save is wiped from memory afterwards.
+- The bcrypt, Argon2 and SHA-crypt cost caps parse the hash the same way the libraries do. Crafted hashes such as `$2b$031$…` can no longer bypass the cap.
+- Checksum files escape and unescape file names the way GNU coreutils does, so a file name containing a newline cannot plant a forged line.
+- User IDs from the keyring and from keyserver search results have control and bidi characters replaced.
+
+### Fixed
+
+- Keys whose primary secret key is offline (`sec#`) but which have secret subkeys can sign and be deleted.
+- Verify clears its result when the input changes, and a running verify can no longer attach its result to a newer input.
+- Imports started from the Keys tab finish even when another tab is shown, and a second import can't overwrite the first.
+- Keyserver errors also appear as a notice, and the keys.openpgp.org verification panel survives a change of section.
+- Closing the Export dialog while saving no longer loses the result.
+- A detached signature without a data file is refused instead of silently checking a neighbouring file.
+- Checksum files with a UTF-8 BOM, and names with leading or trailing spaces or asterisks, are read correctly.
+- The expiry end of day is correct across DST gaps.
+- The footer shows the GnuPG home only once.
+- Error notices are no longer dropped before info notices.
+- The top bar fits the minimum window width.
+- Closing the window stops running gpg processes and removes leftover `.part` files and temporary directories.
+- A message that is only signed, by a key you don't have or an expired one, shows its content again (with a warning) instead of an error.
+- Output files with very long names work: the temporary name is shortened to fit.
+- The overwrite prompt appears right after an operation wrote the output file.
+
+### Changed
+
+- gpg calls can be cancelled, and keyserver operations time out. gpg runs with English messages (`LC_MESSAGES=C`); the passphrase dialog keeps your language.
+- The expiry date is entered as strict `yyyy-MM-dd` text, with a calendar whose header is `yyyy-MM` and that has no 10-year limit.
+- Decrypt warns when the input was not encrypted. It has a Clear button, and decrypted text and Passwords tab secrets are wiped when you leave those tabs.
+- Large text results are not displayed in full; use Save.
+- Fetching or importing by a 64-bit key ID shows a warning. The keys.openpgp.org upload notes that it does not use dirmngr proxy or Tor settings, but it does use the proxy environment variables.
+- Imported revocations are counted in the import summary.
+
 [↑ Back to TOC](#table-of-contents)
 
 ## [0.3.0] - 2026-11-21
